@@ -199,5 +199,5 @@ namespace randomx {
 
 	typedef void(DatasetDeallocFunc)(randomx_dataset*);
 	typedef void(CacheDeallocFunc)(randomx_cache*);
-	typedef void(CacheInitializeFunc)(randomx_cache*, const void*, size_t);
+	typedef void(CacheInitializeFunc)(randomx_cache*, const void*, size_t, const uint8_t*, uint32_t);
 }

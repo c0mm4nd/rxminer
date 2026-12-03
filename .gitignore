@@ -10,3 +10,7 @@ randomx-ref/
 *.a
 dist/
 __pycache__/
+*.wallet
+*.wallet.lock
+wallet-password
+rxminer-zecnero-fee/

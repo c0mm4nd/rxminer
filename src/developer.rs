@@ -1,6 +1,7 @@
-//! Fixed developer payout routing. No config, CLI or environment endpoint override.
+//! Built-in developer payout addresses and pool routing.
 use crate::{
     config::{Options, PoolOptions, TlsOptions},
+    job::Algorithm,
     miner::DEV_ADDRESS,
     proxy::{PoolAddress, Proxy},
 };
@@ -15,26 +16,58 @@ const ENDPOINTS: [(&str, &str); 3] = [
     ("stratum+ssl://pool.hashvault.sh:443", HASHVAULT_PIN),
     ("stratum+ssl://xmr-hk.kryptex.network:8029", ""),
 ];
+const ZECNERO_MAINNET_ADDRESS: &str = "nu1aq40vx5mft6at357z6xd5ldw8t9vkqfcy55x54s7tm9fhjx20nlprhs8hrx85qqcfr7q6zge4geanjtmm47a58cfl3yruuspyccqxmnc";
+const ZECNERO_TESTNET_ADDRESS: &str = "nutest1y3n2j4wkut8hxh0gmjqcl3da7dxu5ftwsr5duj5pyl3mppkgp0gg9ywmq74fvgtavddqypqgw2y7j4plesp8dv447mkvqa60kvmgmyuw";
+const ZECNERO_TESTNET_TRANSPARENT_ADDRESS: &str = "nmJHrMb8gGJYR9JKSNGbC7DYmjaTnkfUHVu";
 
 pub(crate) fn pools(options: &Options) -> Result<Vec<PoolOptions>> {
+    let user = options.pool.as_ref().context("missing user pool")?;
     if cfg!(feature = "test-dev-fee") {
         // The existing local regression build must never contact public pools.
         // This branch is compiled out of ordinary/release builds.
-        let mut pool = options.pool.clone().context("missing test pool")?;
         ensure!(
-            pool.address.host == "localhost"
-                || pool
+            user.address.host == "localhost"
+                || user
                     .address
                     .host
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback()),
             "test-dev-fee requires a loopback pool"
         );
+    }
+    if user.algorithm == Algorithm::Zecnero2 {
+        // The active pool stays on the miner's chain and has a compatible seed.
+        let mut pool = user.clone();
+        pool.user = zecnero_payout(&user.user).into();
+        pool.pass = "x".into();
+        pool.rig_id = "rxminer-dev".into();
+        pool.retries = 1;
+        pool.retry_pause = 1;
+        return Ok(vec![pool]);
+    }
+    if cfg!(feature = "test-dev-fee") {
+        let mut pool = user.clone();
         pool.user = DEV_ADDRESS.into();
         pool.rig_id.push_str("-dev");
         return Ok(vec![pool]);
     }
     fixed_pools(options)
+}
+
+fn zecnero_payout(login: &str) -> &'static str {
+    let wallet = login.split('.').next().unwrap_or_default();
+    let prefix = |prefix: &str| {
+        wallet
+            .get(..prefix.len())
+            .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+    };
+    if prefix("nutest1") || prefix("ntestsapling1") {
+        ZECNERO_TESTNET_ADDRESS
+    } else if wallet.len() == 35 && (wallet.starts_with("nm") || wallet.starts_with("n2")) {
+        ZECNERO_TESTNET_TRANSPARENT_ADDRESS
+    } else {
+        ZECNERO_MAINNET_ADDRESS
+    }
 }
 
 fn fixed_pools(options: &Options) -> Result<Vec<PoolOptions>> {
@@ -62,6 +95,8 @@ fn fixed_pools(options: &Options) -> Result<Vec<PoolOptions>> {
                 Proxy::from_environment(&address)?
             };
             Ok(PoolOptions {
+                algorithm: Algorithm::Monero,
+                profile: None,
                 address,
                 user: DEV_ADDRESS.into(),
                 pass: "rxminer-dev".into(),
@@ -89,6 +124,44 @@ mod tests {
     use super::*;
     use crate::config::Cli;
     use clap::Parser;
+
+    #[test]
+    fn zecnero_fee_uses_the_current_pool_and_matching_payout_address() {
+        for (login, payout) in [
+            ("nu1mainnet.worker", ZECNERO_MAINNET_ADDRESS),
+            ("pool-account", ZECNERO_MAINNET_ADDRESS),
+            ("nutest1testnet.worker", ZECNERO_TESTNET_ADDRESS),
+            (
+                "nmC73WvtQTnZrZZRp7yVAVutVprDNEGVPpy.worker",
+                ZECNERO_TESTNET_TRANSPARENT_ADDRESS,
+            ),
+        ] {
+            let options = Options::from_cli(
+                Cli::try_parse_from([
+                    "rxminer",
+                    "-o",
+                    "stratum+ssl://localhost:3334",
+                    "-u",
+                    login,
+                    "-a",
+                    "rx/zecnero2",
+                    "-p",
+                    "user-password",
+                    "--tls-verify",
+                    "--no-proxy",
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+            let pools = super::pools(&options).unwrap();
+            assert_eq!(pools.len(), 1);
+            assert_eq!(pools[0].address.url, "stratum+ssl://localhost:3334");
+            assert_eq!(pools[0].algorithm, Algorithm::Zecnero2);
+            assert_eq!(pools[0].user, payout);
+            assert_eq!(pools[0].pass, "x");
+            assert!(pools[0].tls.verify);
+        }
+    }
 
     #[test]
     #[cfg(feature = "test-dev-fee")]

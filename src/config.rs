@@ -1,5 +1,5 @@
 use crate::{
-    job::decode_seed,
+    job::{decode_seed, Algorithm},
     proxy::{PoolAddress, Proxy},
     randomx::{MemoryMode, Tuning},
     topology::{self, Core},
@@ -207,6 +207,8 @@ struct CpuConfig {
     rx: Option<Value>,
     #[serde(rename = "rx/0")]
     rx_0: Option<Value>,
+    #[serde(rename = "rx/zecnero2")]
+    rx_zecnero2: Option<Value>,
     #[serde(rename = "*")]
     fallback: Option<Value>,
     // RxMiner extensions, not alternate spellings of XMRig fields.
@@ -228,6 +230,7 @@ impl Default for CpuConfig {
             profiles: BTreeMap::new(),
             rx: None,
             rx_0: None,
+            rx_zecnero2: None,
             fallback: None,
             smt: false,
             thp: true,
@@ -355,6 +358,8 @@ impl Default for FileConfig {
 
 #[derive(Clone, Debug)]
 pub struct PoolOptions {
+    pub algorithm: Algorithm,
+    pub profile: Option<Vec<Option<usize>>>,
     pub address: PoolAddress,
     pub user: String,
     pub pass: String,
@@ -412,18 +417,19 @@ pub struct Options {
     pub http_port: u16,
     pub http_access_token: Option<String>,
     pub benchmark: Option<Benchmark>,
+    pub benchmark_algorithm: Algorithm,
     pub expected_hash: Option<u64>,
     pub seed: [u8; 32],
     pub print_time: u64,
     pub dry_run: bool,
 }
 
-fn algorithm(value: Option<&str>) -> Result<()> {
-    ensure!(
-        value.is_none_or(|v| v == "rx/0" || v == "rx"),
-        "only the rx/0 algorithm is supported"
-    );
-    Ok(())
+fn coin_algorithm(value: &str) -> Result<Algorithm> {
+    match value.to_ascii_lowercase().as_str() {
+        "monero" | "xmr" => Ok(Algorithm::Monero),
+        "zecnero" | "zmr" => Ok(Algorithm::Zecnero2),
+        _ => bail!("unsupported coin {value}"),
+    }
 }
 
 fn benchmark_size(value: &str) -> Result<u64> {
@@ -513,7 +519,7 @@ fn profile(value: &Value) -> Result<Vec<Option<usize>>> {
             .map(|i| mask.as_ref().and_then(|cpus| cpus.get(i).copied()))
             .collect()
     } else {
-        bail!("cpu.rx must be a thread array or object; disabling rx/0 leaves no mining backend")
+        bail!("the RandomX CPU profile must be a thread array or object")
     };
     ensure!(
         (1..=1024).contains(&values.len()),
@@ -523,6 +529,12 @@ fn profile(value: &Value) -> Result<Vec<Option<usize>>> {
 }
 
 impl Options {
+    pub fn algorithm(&self) -> Algorithm {
+        self.pool
+            .as_ref()
+            .map_or(self.benchmark_algorithm, |pool| pool.algorithm)
+    }
+
     pub fn from_json(cli: Cli, bytes: &[u8]) -> Result<Self> {
         Self::resolve(
             cli,
@@ -658,12 +670,58 @@ impl Options {
         if cli.no_huge_pages {
             huge_pages = false;
         }
-        let selected_profile = file
-            .cpu
-            .rx_0
-            .as_ref()
-            .or(file.cpu.rx.as_ref())
-            .or(file.cpu.fallback.as_ref());
+        let bench = &file.benchmark;
+        let benchmark = if let Some(seconds) = cli.benchmark {
+            Some(Benchmark::Seconds(seconds))
+        } else if let Some(size) = &cli.bench {
+            Some(Benchmark::Hashes(benchmark_size(size)?))
+        } else {
+            ensure!(
+                bench.size.is_none() || bench.seconds.is_none(),
+                "benchmark.size and benchmark.seconds are mutually exclusive"
+            );
+            if let Some(size) = &bench.size {
+                Some(Benchmark::Hashes(benchmark_size(size)?))
+            } else {
+                bench.seconds.map(Benchmark::Seconds)
+            }
+        };
+        if let Some(Benchmark::Seconds(n)) = benchmark {
+            ensure!((1..=86400).contains(&n), "benchmark duration out of range");
+        }
+        let mut pool = file.pools.pop().unwrap_or_default();
+        let cli_algorithm = cli.algo.as_deref().map(Algorithm::parse).transpose()?;
+        let cli_coin = cli.coin.as_deref().map(coin_algorithm).transpose()?;
+        let pool_algorithm = if let Some(algorithm) = cli_algorithm.or(cli_coin) {
+            ensure!(
+                cli_coin.is_none_or(|coin| coin == algorithm),
+                "--coin and --algo select different algorithms"
+            );
+            algorithm
+        } else {
+            let configured_algorithm = pool.algo.as_deref().map(Algorithm::parse).transpose()?;
+            let configured_coin = pool.coin.as_deref().map(coin_algorithm).transpose()?;
+            let algorithm = configured_algorithm.or(configured_coin).unwrap_or_default();
+            ensure!(
+                configured_coin.is_none_or(|coin| coin == algorithm),
+                "pool coin and algo select different algorithms"
+            );
+            algorithm
+        };
+        let benchmark_algorithm = cli_algorithm
+            .or(bench.algo.as_deref().map(Algorithm::parse).transpose()?)
+            .unwrap_or(pool_algorithm);
+        let algorithm = if benchmark.is_some() {
+            benchmark_algorithm
+        } else {
+            pool_algorithm
+        };
+        let selected_profile = match algorithm {
+            Algorithm::Monero => file.cpu.rx_0.as_ref(),
+            Algorithm::Zecnero2 => file.cpu.rx_zecnero2.as_ref(),
+        }
+        .or(file.cpu.rx.as_ref())
+        .or(file.cpu.fallback.as_ref());
         let mut selected_profile = selected_profile
             .map(|value| {
                 let mut value = value;
@@ -701,26 +759,6 @@ impl Options {
                     .collect(),
             );
         }
-        let bench = &file.benchmark;
-        algorithm(bench.algo.as_deref())?;
-        let benchmark = if let Some(seconds) = cli.benchmark {
-            Some(Benchmark::Seconds(seconds))
-        } else if let Some(size) = &cli.bench {
-            Some(Benchmark::Hashes(benchmark_size(size)?))
-        } else {
-            ensure!(
-                bench.size.is_none() || bench.seconds.is_none(),
-                "benchmark.size and benchmark.seconds are mutually exclusive"
-            );
-            if let Some(size) = &bench.size {
-                Some(Benchmark::Hashes(benchmark_size(size)?))
-            } else {
-                bench.seconds.map(Benchmark::Seconds)
-            }
-        };
-        if let Some(Benchmark::Seconds(n)) = benchmark {
-            ensure!((1..=86400).contains(&n), "benchmark duration out of range");
-        }
         let seed = cli
             .seed
             .as_ref()
@@ -728,8 +766,6 @@ impl Options {
             .map(|s| decode_seed(s))
             .transpose()?
             .unwrap_or([0; 32]);
-        file.pools.retain(|pool| pool.enabled);
-        let mut pool = file.pools.pop().unwrap_or_default();
         if let Some(v) = cli.url {
             pool.url = v;
         }
@@ -747,12 +783,6 @@ impl Options {
         if let Some(v) = cli.rig_id {
             pool.rig_id = Some(v);
         }
-        algorithm(cli.algo.as_deref().or(pool.algo.as_deref()))?;
-        let coin = cli.coin.as_deref().or(pool.coin.as_deref());
-        ensure!(
-            coin.is_none_or(|s| s.eq_ignore_ascii_case("monero") || s.eq_ignore_ascii_case("xmr")),
-            "only Monero (rx/0) coin selection is supported"
-        );
         ensure!(
             !pool.daemon && pool.self_select.is_none() && !pool.submit_to_origin,
             "daemon and self-select modes are not supported"
@@ -822,6 +852,8 @@ impl Options {
                 Proxy::from_environment(&address)?
             };
             Some(PoolOptions {
+                algorithm: pool_algorithm,
+                profile: selected_profile.clone(),
                 address,
                 user: pool.user,
                 pass: pool.pass,
@@ -915,6 +947,7 @@ impl Options {
             http_port: if http_enabled { http_port } else { 0 },
             http_access_token: token,
             benchmark,
+            benchmark_algorithm,
             expected_hash,
             seed,
             print_time,
@@ -1023,6 +1056,28 @@ mod tests {
         assert_eq!(pool.pass, "password:tail");
         assert_eq!(pool.rig_id, "rig");
         assert_eq!(pool.proxy.unwrap().label(), "socks5h://proxy.example:1080");
+    }
+
+    #[test]
+    fn zecnero_algorithm_and_cpu_profile_follow_the_pool_or_benchmark() {
+        let config = r#"{
+            "pools":[{"url":"localhost:3333","user":"xmr"},
+                     {"url":"localhost:3334","user":"zmr","coin":"zmr"}],
+            "cpu":{"rx/0":[-1],"rx/zecnero2":[-1,-1]}
+        }"#;
+        let pools = options(&["rxminer", "--no-proxy"], config).unwrap().pools;
+        assert_eq!(pools[0].algorithm, Algorithm::Monero);
+        assert_eq!(pools[0].profile, Some(vec![None]));
+        assert_eq!(pools[1].algorithm, Algorithm::Zecnero2);
+        assert_eq!(pools[1].profile, Some(vec![None; 2]));
+
+        let benchmark = options(
+            &["rxminer", "-a", "rx/zecnero2", "--benchmark-seconds", "1"],
+            config,
+        )
+        .unwrap();
+        assert_eq!(benchmark.algorithm(), Algorithm::Zecnero2);
+        assert_eq!(benchmark.profile, Some(vec![None; 2]));
     }
     #[test]
     fn canonical_config_and_benchmark() {

@@ -8,7 +8,15 @@ mod support;
 use anyhow::{ensure, Result};
 use network::{Api, Certificate, Pool, Proxy};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, net::TcpListener, path::Path, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    net::TcpListener,
+    path::Path,
+    thread,
+    time::Duration,
+};
 use support::{miner_command, port, test_cpus, wait_until, write_json, Process, TempDir};
 
 fn binary() -> &'static Path {
@@ -37,6 +45,166 @@ fn signal_pid(pid: i32, signal: i32) -> Result<()> {
         std::io::Error::last_os_error()
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "local Zecnero Stratum regression; initializes a RandomX cache"]
+fn zecnero2_submits_official_proof() -> Result<()> {
+    check_zecnero2_proof("light")
+}
+
+#[test]
+#[ignore = "local Zecnero Stratum regression; allocates a full dataset"]
+fn zecnero2_fast_submits_official_proof() -> Result<()> {
+    check_zecnero2_proof("fast")
+}
+
+fn check_zecnero2_proof(mode: &str) -> Result<()> {
+    // Zecnero's vectors-v2.json, chain_height_1 (12fa94a9).
+    let seed = "d085a20629600cdc33434aba1a204bbcef5cc35b8d8f6a8afc75cb1248a943a5";
+    let mut blob = hex::decode(concat!(
+        "04000000d085a20629600cdc33434aba1a204bbcef5cc35b8d8f6a8afc75cb1248a943a5",
+        "14c54978be2283f44eb0998a2f6ef6460a284495d8f1ebf429e8c9a4815dde12",
+        "09c862f73a6f7030da7670af943c383237e05beaa375585e58da2e770cb02922",
+        "cbec366b0000101e0000000000000000000000000000000000000000000000000000000000000000"
+    ))?;
+    // The second attempt wraps to the vector's zero nonce.
+    blob[108..112].fill(0xff);
+    let temp = TempDir::new("zecnero2")?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let api = Api {
+        port: port()?,
+        token: "zecnero-test".into(),
+        certificate: None,
+    };
+    let mut command = miner_command(binary())?;
+    command.args([
+        "-o",
+        &listener.local_addr()?.to_string(),
+        "-u",
+        "nutest1user-wallet",
+        "-a",
+        "rx/zecnero2",
+        "--no-proxy",
+        "--threads",
+        "1",
+        "--no-huge-pages",
+        "--randomx-mode",
+        mode,
+        "--http-port",
+        &api.port.to_string(),
+        "--http-access-token",
+        &api.token,
+    ]);
+    let mut miner = Process::spawn(&mut command, temp.0.join("miner.log"))?;
+    let mut connect = || -> Result<_> {
+        let socket = wait_until(10, || match listener.accept() {
+            Ok((socket, _)) => Ok(Some(socket)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                miner.ensure_running()?;
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        })?;
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        stream.read_line(&mut line)?;
+        let login: Value = serde_json::from_str(&line)?;
+        assert_eq!(login["method"], "login");
+        assert_eq!(login["params"]["algo"], json!(["rx/zecnero2"]));
+        Ok((stream, login))
+    };
+    let mut user = connect()?;
+    let mut dev = connect()?;
+    if user.1["params"]["login"] != "nutest1user-wallet" {
+        std::mem::swap(&mut user, &mut dev);
+    }
+    let (mut stream, login) = user;
+    let (mut dev_stream, dev_login) = dev;
+    assert_eq!(login["params"]["login"], "nutest1user-wallet");
+    let fee_address = dev_login["params"]["login"].as_str().unwrap();
+    assert!(fee_address.starts_with("nutest1"));
+    assert_ne!(fee_address, login["params"]["login"]);
+    assert_eq!(dev_login["params"]["rigid"], "rxminer-dev");
+    writeln!(
+        dev_stream.get_mut(),
+        "{}",
+        json!({"id":dev_login["id"], "result":{
+            "id":"zecnero-fee-session", "extensions":["algo"], "job":{
+                "job_id":"zecnero-fee-job", "blob":hex::encode(&blob), "seed_hash":seed,
+                "algo":"rx/zecnero2", "target":"ffffffffffffffff", "height":52063
+            }
+        }})
+    )?;
+    // The initial fee window is shorter than a light-mode batch under load.
+    // Let the fee job arrive before the first user job starts the workers.
+    api.wait_for(&mut miner, 10, |value| {
+        value["dev_pool"]["connected"] == true
+    })?;
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        json!({"id":login["id"], "result":{
+            "id":"zecnero-session", "extensions":["algo"], "job":{
+                "job_id":"zecnero-job", "blob":hex::encode(blob), "seed_hash":seed,
+                "algo":"rx/zecnero2", "target":"00000000000000e0", "height":52063
+            }
+        }})
+    )?;
+    let mut line = String::new();
+    dev_stream.read_line(&mut line)?;
+    let share: Value = serde_json::from_str(&line)?;
+    assert_eq!(share["method"], "submit");
+    assert_eq!(share["params"]["id"], "zecnero-fee-session");
+    assert_eq!(share["params"]["job_id"], "zecnero-fee-job");
+    assert_eq!(share["params"]["algo"], "rx/zecnero2");
+    writeln!(
+        dev_stream.get_mut(),
+        "{}",
+        json!({"id":share["id"], "result":{"status":"OK"}})
+    )?;
+    // The target is between the vector's commitment and its raw hash.
+    let mut found = false;
+    for _ in 0..8 {
+        line.clear();
+        stream.read_line(&mut line)?;
+        let share: Value = serde_json::from_str(&line)?;
+        assert_eq!(share["method"], "submit");
+        let params = &share["params"];
+        if params["nonce"] == "00000000" {
+            assert_eq!(params["id"], "zecnero-session");
+            assert_eq!(params["job_id"], "zecnero-job");
+            assert_eq!(params["algo"], "rx/zecnero2");
+            assert_eq!(
+                params["result"],
+                "2de9d334cb540df54e2c393fd3629d8771bfd42f66775de45581d7cdd061cdd0"
+            );
+            assert_eq!(
+                params["commitment"],
+                "4a089c2937164e3415646ed789a4828358ab92686cba2fe727c223f0709344f5"
+            );
+            writeln!(
+                stream.get_mut(),
+                "{}",
+                json!({"id":share["id"], "result":{"status":"OK"}})
+            )?;
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "Zecnero vector nonce was not submitted");
+    api.wait_for(&mut miner, 10, |value| {
+        value["algorithm"] == "rx/zecnero2"
+            && value["shares"]["accepted"] == 1
+            && value["dev_shares"]["accepted"] == 1
+            && value["dev_fee"]["percent"] == "0.9%"
+            && value["dev_fee"]["address"] == fee_address
+    })?;
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    signal_pid(miner.id() as i32, libc::SIGTERM)?;
+    miner.success(10)
 }
 
 #[test]

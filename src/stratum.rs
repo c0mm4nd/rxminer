@@ -1,4 +1,10 @@
-use crate::{config::PoolOptions, control::Control, job::Job, proxy};
+use crate::{
+    config::PoolOptions,
+    control::Control,
+    job::{Algorithm, Job, ZECNERO_BLOB_SIZE},
+    proxy,
+    randomx::commitment,
+};
 use anyhow::{bail, ensure, Context, Result};
 use arc_swap::ArcSwapOption;
 use rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
@@ -45,11 +51,13 @@ impl ClientState {
 }
 
 struct Share {
+    algorithm: Algorithm,
     job_id: String,
     session: u64,
     height: u64,
     nonce: u32,
-    hash: [u8; 32],
+    result: [u8; 32],
+    randomx_hash: Option<[u8; 32]>,
     queued_at: Instant,
 }
 
@@ -70,12 +78,24 @@ impl Submitter {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let (result, randomx_hash) = if job.algorithm.is_v2() {
+            let Ok(mut blob) = <[u8; ZECNERO_BLOB_SIZE]>::try_from(job.blob.as_slice()) else {
+                self.state.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            blob[job.algorithm.nonce_range()].copy_from_slice(&nonce.to_le_bytes());
+            (commitment(&blob, &hash), Some(hash))
+        } else {
+            (hash, None)
+        };
         let share = Share {
+            algorithm: job.algorithm,
             job_id: job.id.clone(),
             session: job.session,
             height: job.height,
             nonce,
-            hash,
+            result,
+            randomx_hash,
             queued_at: Instant::now(),
         };
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
@@ -399,7 +419,7 @@ fn session_loop(
     let mut transport = Transport::connect(options, stop, control, dev)?;
     transport.send(json!({"id":1,"jsonrpc":"2.0","method":"login","params":{
         "login":options.user, "pass":options.pass, "rigid":options.rig_id,
-        "agent":options.user_agent, "algo":["rx/0"]}}))?;
+        "agent":options.user_agent, "algo":[options.algorithm.name()]}}))?;
     let mut login_id: Option<String> = None;
     let mut last_keepalive = Instant::now();
     let login_deadline = last_keepalive + Duration::from_secs(10);
@@ -447,7 +467,7 @@ fn session_loop(
                         serde_json::from_slice(line).context("invalid pool JSON")?;
                     handle_message(
                         message,
-                        (dev, options.nicehash),
+                        (dev, options.nicehash, options.algorithm),
                         session,
                         state,
                         &mut login_id,
@@ -524,26 +544,34 @@ fn keepalive_interval(options: &PoolOptions, state: &ClientState) -> u64 {
 
 fn share_request(id: u64, login_id: &str, share: &Share, state: &ClientState) -> Value {
     let mut request = json!({"id":id,"jsonrpc":"2.0","method":"submit","params":{
-        "id":login_id,"job_id":share.job_id,"nonce":hex::encode(share.nonce.to_le_bytes()),"result":hex::encode(share.hash)}});
+        "id":login_id,"job_id":share.job_id,"nonce":hex::encode(share.nonce.to_le_bytes()),"result":hex::encode(share.result)}});
     if state.algo.load(Ordering::Relaxed) {
-        request["params"]["algo"] = "rx/0".into();
+        request["params"]["algo"] = share.algorithm.name().into();
+    }
+    if let Some(hash) = share.randomx_hash {
+        request["params"]["commitment"] = hex::encode(hash).into();
     }
     request
 }
 
 fn handle_message(
     message: Value,
-    mode: (bool, bool),
+    mode: (bool, bool, Algorithm),
     session: u64,
     state: &ClientState,
     login_id: &mut Option<String>,
     activity: &mut SessionActivity,
 ) -> Result<()> {
-    let (dev, nicehash) = mode;
+    let (dev, nicehash, algorithm) = mode;
     if let Some(method) = message.get("method").and_then(Value::as_str) {
         if method == "job" {
             ensure!(login_id.is_some(), "job notification before login");
-            let mut job = Job::parse(message["params"].clone(), dev, session)?;
+            let mut job = Job::parse_with_algorithm(
+                message["params"].clone(),
+                dev,
+                session,
+                Some(algorithm),
+            )?;
             job.nicehash = nicehash || state.nicehash.load(Ordering::Relaxed);
             let job = Arc::new(job);
             state.job.store(Some(job.clone()));
@@ -565,7 +593,8 @@ fn handle_message(
             .as_str()
             .filter(|id| !id.is_empty())
             .context("login response has no session id")?;
-        let mut job = Job::parse(result["job"].clone(), dev, session)?;
+        let mut job =
+            Job::parse_with_algorithm(result["job"].clone(), dev, session, Some(algorithm))?;
         let extension = |name: &str| {
             result["extensions"]
                 .as_array()
@@ -829,11 +858,13 @@ mod tests {
         .unwrap();
         let mut pool = options.pool.unwrap();
         let share = Share {
+            algorithm: Algorithm::Monero,
             job_id: "job".into(),
             session: 1,
             height: 0,
             nonce: 0xab123456,
-            hash: [0x12; 32],
+            result: [0x12; 32],
+            randomx_hash: None,
             queued_at: Instant::now(),
         };
         // A reconnect to a server without extensions must clear the old capabilities.
@@ -841,7 +872,7 @@ mod tests {
             let advertised = !extensions.as_array().unwrap().is_empty();
             handle_message(json!({"id":1,"result":{"id":"session", "extensions":extensions,
                 "job":{"job_id":"job", "blob":"00".repeat(76), "seed_hash":"00".repeat(32), "target":"ffffffff"}}}),
-                (false, false), 1, &state, &mut login, &mut activity).unwrap();
+                (false, false, Algorithm::Monero), 1, &state, &mut login, &mut activity).unwrap();
             let request = share_request(2, "session", &share, &state);
             assert_eq!(request["params"]["nonce"], "563412ab");
             assert_eq!(request["params"].get("algo").is_some(), advertised);
@@ -925,7 +956,7 @@ mod tests {
             .extend([(2, pending_share(now)), (3, pending_share(now))]);
         assert!(handle_message(
             json!({"id":1,"error":{"message":"denied"}}),
-            (true, false),
+            (true, false, Algorithm::Monero),
             1,
             &state,
             &mut login,
@@ -934,7 +965,7 @@ mod tests {
         .is_err());
         handle_message(
             json!({"id":2,"error":{"message":"stale"}}),
-            (false, false),
+            (false, false, Algorithm::Monero),
             1,
             &state,
             &mut login,
@@ -943,7 +974,7 @@ mod tests {
         .unwrap();
         handle_message(
             json!({"id":3,"error":null,"result":{"status":"OK"}}),
-            (false, false),
+            (false, false, Algorithm::Monero),
             1,
             &state,
             &mut login,
@@ -997,7 +1028,7 @@ mod tests {
 
         handle_message(
             json!({"id":3,"result":{"status":"OK"}}),
-            (false, false),
+            (false, false, Algorithm::Monero),
             1,
             &state,
             &mut login,
@@ -1012,7 +1043,7 @@ mod tests {
             .contains("keepalive request 2"));
         handle_message(
             json!({"id":2,"result":{"status":"KEEPALIVED"}}),
-            (false, false),
+            (false, false, Algorithm::Monero),
             1,
             &state,
             &mut login,
@@ -1034,7 +1065,7 @@ mod tests {
         activity.keepalive_request = Some((2, now));
         handle_message(
             json!({"id":2,"error":{"code":-32601,"message":"method not found"}}),
-            (false, false),
+            (false, false, Algorithm::Monero),
             1,
             &state,
             &mut login,

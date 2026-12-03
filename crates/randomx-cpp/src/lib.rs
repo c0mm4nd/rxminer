@@ -140,7 +140,13 @@ unsafe extern "C" {
     fn rxm_set_prefetch_mode(mode: libc::c_int);
     fn randomx_get_flags() -> c_uint;
     fn randomx_alloc_cache(flags: c_uint) -> *mut c_void;
-    fn rxm_init_cache(cache: *mut c_void, key: *const c_void, len: usize) -> bool;
+    fn rxm_init_cache(
+        cache: *mut c_void,
+        key: *const c_void,
+        len: usize,
+        salt: *const u8,
+        salt_len: u32,
+    ) -> bool;
     fn randomx_release_cache(cache: *mut c_void);
     fn randomx_alloc_dataset(flags: c_uint) -> *mut c_void;
     fn randomx_dataset_item_count() -> c_ulong;
@@ -185,8 +191,10 @@ unsafe impl Send for Cache {}
 unsafe impl Sync for Cache {}
 
 impl Cache {
-    fn with_tuning(seed: &[u8], tuning: Tuning, huge: bool) -> Result<Self> {
+    fn with_tuning(seed: &[u8], salt: &[u8], tuning: Tuning, huge: bool) -> Result<Self> {
         tuning.validate()?;
+        let salt_len = u32::try_from(salt.len()).context("invalid Argon2 salt length")?;
+        ensure!(salt_len >= 8, "invalid Argon2 salt length");
         // Cache JIT accelerates full dataset construction only. Light VMs
         // compile their own superscalar code (or interpret cache.programs).
         let cache_jit = if tuning.mode == MemoryMode::Light || !tuning.jit {
@@ -212,10 +220,16 @@ impl Cache {
             NonNull::new(ptr).context("allocate RandomX cache")?,
             flags & LARGE_PAGES != 0,
         );
-        // SAFETY: seed is valid for len bytes; cache is owned and not yet shared.
+        // SAFETY: seed and salt are valid for their lengths; the cache is owned and not yet shared.
         unsafe {
             ensure!(
-                rxm_init_cache(cache.0.as_ptr(), seed.as_ptr().cast(), seed.len()),
+                rxm_init_cache(
+                    cache.0.as_ptr(),
+                    seed.as_ptr().cast(),
+                    seed.len(),
+                    salt.as_ptr(),
+                    salt_len
+                ),
                 "initialize RandomX cache"
             );
         }
@@ -260,6 +274,26 @@ impl Dataset {
         tuning: Tuning,
         setup: impl Fn(usize) -> Result<()> + Sync,
     ) -> Result<Self> {
+        Self::build_with_salt(
+            seed,
+            b"RandomX\x03",
+            threads,
+            stop,
+            huge_pages,
+            tuning,
+            setup,
+        )
+    }
+
+    pub fn build_with_salt(
+        seed: &[u8],
+        salt: &[u8],
+        threads: usize,
+        stop: &AtomicBool,
+        huge_pages: bool,
+        tuning: Tuning,
+        setup: impl Fn(usize) -> Result<()> + Sync,
+    ) -> Result<Self> {
         tuning.validate()?;
         ensure!(
             threads > 0 && !stop.load(Ordering::Relaxed),
@@ -269,7 +303,7 @@ impl Dataset {
         // The initialized cache belongs to this attempt, not to the full-mode
         // branch. If allocation or an initializer fails, light mode can take
         // ownership without another 256 MiB allocation and cache initialization.
-        let cache = Cache::with_tuning(seed, tuning, huge_pages)?;
+        let cache = Cache::with_tuning(seed, salt, tuning, huge_pages)?;
         ensure!(!stop.load(Ordering::Relaxed), "initialization interrupted");
         if tuning.mode != MemoryMode::Light {
             match Self::build_full(&cache, threads, stop, huge_pages, tuning, &setup) {

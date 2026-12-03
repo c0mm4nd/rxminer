@@ -6,7 +6,7 @@
 
 AI-optimized RandomX miner.
 
-Supports `rx/0` pools with selectable pure Rust and bundled C++ hashing
+Supports Monero `rx/0` and Zecnero `rx/zecnero2` pools with selectable pure Rust and bundled C++ hashing
 backends, and Rust configuration, workers, Stratum and HTTP API.
 
 Rust JITs support x86-64, ARM64 and Linux RV64, with a selectable interpreter.
@@ -63,6 +63,12 @@ Both variants use the same CLI and configuration. See the
 rxminer -o stratum+ssl://pool.example.com:443 -u WALLET -p x --tls-verify
 rxminer -c config.json --dry-run      # validate config and CPU selection only
 rxminer --benchmark-seconds 60        # offline, no pool connection
+```
+
+Use your Zecnero unified address for testnet pool mining. [Zecnero mining guide](https://zecnero.org/guides/how-to-mine-zecnero)
+
+```bash
+rxminer -o stratum+ssl://stratum.zecnero.org:3334 -u YOUR_UNIFIED_ADDRESS -a rx/zecnero2 --tls-verify
 ```
 
 `--tls` without `--tls-verify` does not verify certificates.

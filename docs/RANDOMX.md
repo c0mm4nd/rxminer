@@ -1,6 +1,6 @@
 # RandomX support
 
-RxMiner is an AI-optimized RandomX miner for `rx/0` pools. Its default hashing backend is the
+RxMiner is an AI-optimized RandomX miner for `rx/0` and `rx/zecnero2` pools. Its default hashing backend is the
 Rust JITs in `crates/randomx-rust/src/randomx_jit/` on x86-64, ARM64 and Linux RV64, with a selectable
 portable interpreter in `crates/randomx-rust/src/randomx_core/`. Both support full/light memory modes,
 parallel dataset initialization, CPU affinity and NUMA placement.
@@ -10,11 +10,12 @@ randomx-cpp` to build the independently maintained C++ crate instead. The Rust
 crate has no native build dependencies; the C++ crate owns its `cc` build script
 and bundled sources. TLS still uses ring in both configurations.
 
-The miner accepts `rx/0` jobs. Native regression coverage also exercises
-RandomX v2, but this does not enable v2 pool jobs or other mining algorithms.
-The Monero-style profile uses nonce offset 39 and CryptoNote share-target
-encoding. Other coins may require different header layouts, seed schedules
-or pool protocols.
+Monero `rx/0` uses RandomX v1, nonce offset 39 and CryptoNote share-target
+encoding. Zecnero `rx/zecnero2` uses RandomX v2 with the ten-byte Argon2 salt
+`ZecneroRX\x01`, a 140-byte header prefix and nonce offset 108. It checks the
+BLAKE2b-256 commitment of the header prefix followed by the RandomX hash against
+the share target. Stratum calls the commitment `result` and the raw RandomX hash
+`commitment`. See the [Zecnero Stratum implementation](https://gitlab.com/zecnero/zecnero-bridge/-/blob/master/src/stratum/messages.rs).
 
 ## Source and license
 

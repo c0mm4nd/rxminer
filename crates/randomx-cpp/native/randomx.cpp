@@ -135,7 +135,7 @@ extern "C" {
 		std::string cacheKey;
 		cacheKey.assign((const char *)key, keySize);
 		if (cache->cacheKey != cacheKey || !cache->isInitialized()) {
-			cache->initialize(cache, key, keySize);
+			cache->initialize(cache, key, keySize, reinterpret_cast<const uint8_t*>(RANDOMX_ARGON_SALT), randomx::ArgonSaltSize);
 			cache->cacheKey = cacheKey;
 		}
 	}

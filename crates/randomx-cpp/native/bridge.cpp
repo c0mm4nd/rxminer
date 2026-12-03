@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Rust ownership boundary for the bundled RandomX implementation.
 #include "randomx.h"
+#include "dataset.hpp"
 #include "virtual_machine.hpp"
 extern "C" const void* rxm_scratchpad(randomx_vm* vm) noexcept {
     return vm->getScratchpad();
@@ -38,8 +39,9 @@ extern "C" bool rxm_hash_last(randomx_vm* vm, void* output, bool v2) noexcept {
     try { version(vm, v2); randomx_calculate_hash_last(vm, output); return true; }
     catch (...) { return false; }
 }
-extern "C" bool rxm_init_cache(randomx_cache* cache, const void* key, size_t len) noexcept {
-    try { randomx_init_cache(cache, key, len); return true; }
+// Rust initializes each owned cache exactly once before sharing it.
+extern "C" bool rxm_init_cache(randomx_cache* cache, const void* key, size_t len, const uint8_t* salt, uint32_t salt_len) noexcept {
+    try { cache->initialize(cache, key, len, salt, salt_len); return true; }
     catch (...) { return false; }
 }
 extern "C" bool rxm_init_dataset(randomx_dataset* data, randomx_cache* cache, unsigned long start, unsigned long count) noexcept {

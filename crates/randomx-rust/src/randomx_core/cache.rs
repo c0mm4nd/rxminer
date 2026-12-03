@@ -57,7 +57,10 @@ pub struct Cache {
     memory: super::memory::Memory<[u64; 128]>,
     pub(crate) programs: [Program; 8],
     fill: fn(&mut [[u64; 128]]),
+    salt: &'static [u8],
 }
+
+pub(crate) const DEFAULT_SALT: &[u8] = b"RandomX\x03";
 
 impl Cache {
     pub fn new(key: &[u8]) -> Result<Self, CacheError> {
@@ -79,13 +82,22 @@ impl Cache {
 
     pub fn with_memory(
         key: &[u8],
+        memory: super::memory::Memory<[u64; 128]>,
+        fill: fn(&mut [[u64; 128]]),
+    ) -> Result<Self, CacheError> {
+        Self::with_salt(key, memory, fill, DEFAULT_SALT)
+    }
+
+    pub(crate) fn with_salt(
+        key: &[u8],
         mut memory: super::memory::Memory<[u64; 128]>,
         fill: fn(&mut [[u64; 128]]),
+        salt: &'static [u8],
     ) -> Result<Self, CacheError> {
         if memory.len() != BLOCKS {
             return Err(CacheError::InvalidRange);
         }
-        let initial = initial_hash(key)?;
+        let initial = initial_hash(key, salt)?;
         first_blocks(&mut memory, initial);
         fill(&mut memory);
         let programs = programs(key);
@@ -93,6 +105,7 @@ impl Cache {
             memory,
             programs,
             fill,
+            salt,
         })
     }
 
@@ -100,7 +113,7 @@ impl Cache {
     /// the previous cache untouched; the first pass overwrites every block.
     /// Retains the originally selected Argon2 kernel.
     pub fn reinitialize(&mut self, key: &[u8]) -> Result<(), CacheError> {
-        let initial = initial_hash(key)?;
+        let initial = initial_hash(key, self.salt)?;
         first_blocks(&mut self.memory, initial);
         (self.fill)(&mut self.memory);
         self.programs = programs(key);
@@ -151,7 +164,7 @@ fn programs(key: &[u8]) -> [Program; 8] {
     std::array::from_fn(|_| scheduler::generate(&mut generator).prepare())
 }
 
-fn initial_hash(key: &[u8]) -> Result<[u8; 72], CacheError> {
+fn initial_hash(key: &[u8], salt: &[u8]) -> Result<[u8; 72], CacheError> {
     let length = u32::try_from(key.len()).map_err(|_| CacheError::KeyTooLong)?;
     let mut hash = Blake2b::new(64).unwrap();
     // Zero tag length is intentional: RandomX consumes Argon2's memory,
@@ -160,8 +173,8 @@ fn initial_hash(key: &[u8]) -> Result<[u8; 72], CacheError> {
         hash.update(&value.to_le_bytes());
     }
     hash.update(key);
-    hash.update(&8u32.to_le_bytes());
-    hash.update(b"RandomX\x03");
+    hash.update(&(salt.len() as u32).to_le_bytes());
+    hash.update(salt);
     hash.update(&[0; 8]); // empty secret and associated data
     let mut initial = [0; 72];
     hash.finalize(&mut initial[..64]).unwrap();

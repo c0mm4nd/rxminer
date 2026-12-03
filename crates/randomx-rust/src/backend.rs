@@ -210,7 +210,31 @@ impl Dataset {
         tuning: Tuning,
         setup: impl Fn(usize) -> Result<()> + Sync,
     ) -> Result<Self> {
+        Self::build_with_salt(
+            seed,
+            crate::randomx_core::cache::DEFAULT_SALT,
+            threads,
+            stop,
+            huge_pages,
+            tuning,
+            setup,
+        )
+    }
+
+    pub fn build_with_salt(
+        seed: &[u8],
+        salt: &'static [u8],
+        threads: usize,
+        stop: &AtomicBool,
+        huge_pages: bool,
+        tuning: Tuning,
+        setup: impl Fn(usize) -> Result<()> + Sync,
+    ) -> Result<Self> {
         tuning.validate()?;
+        ensure!(
+            (8..=u32::MAX as usize).contains(&salt.len()),
+            "invalid Argon2 salt length"
+        );
         ensure!(
             threads > 0 && !stop.load(Ordering::Relaxed),
             "initialization interrupted or no CPUs"
@@ -221,20 +245,21 @@ impl Dataset {
             all(unix, target_arch = "aarch64"),
             all(target_os = "linux", target_arch = "riscv64")
         ))]
-        let cache = crate::randomx_jit::new_cache_with_policy(
+        let cache = crate::randomx_jit::new_cache_with_salt(
             seed,
             tuning.argon2,
             Policy {
                 huge: huge_pages,
                 giga: false,
             },
+            salt,
         )?;
         #[cfg(not(any(
             all(any(unix, windows), target_arch = "x86_64"),
             all(unix, target_arch = "aarch64"),
             all(target_os = "linux", target_arch = "riscv64")
         )))]
-        let cache = Cache::with_memory(
+        let cache = Cache::with_salt(
             seed,
             memory::Mapped::<[u64; 128]>::new(
                 crate::randomx_core::cache::CACHE_SIZE / 1024,
@@ -245,6 +270,7 @@ impl Dataset {
             )?
             .into_memory(),
             crate::randomx_core::cache::fill_memory,
+            salt,
         )?;
         ensure!(!stop.load(Ordering::Relaxed), "initialization interrupted");
         if tuning.mode != MemoryMode::Light {

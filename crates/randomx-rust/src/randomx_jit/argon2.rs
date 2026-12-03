@@ -10,6 +10,7 @@ pub(super) fn cache(
     key: &[u8],
     force: Option<u32>,
     policy: crate::randomx_memory::Policy,
+    salt: &'static [u8],
 ) -> Result<Cache, CacheError> {
     if !available(force) {
         return Err(CacheError::Backend(std::io::Error::other(
@@ -28,7 +29,7 @@ pub(super) fn cache(
         } else {
             crate::randomx_core::cache::fill_memory
         };
-    Cache::with_memory(key, storage, fill)
+    Cache::with_salt(key, storage, fill, salt)
 }
 fn fill_avx2(memory: &mut [[u64; 128]]) {
     assert_eq!(memory.len(), CACHE_SIZE / 1024);
@@ -318,7 +319,13 @@ mod tests {
         if !std::is_x86_feature_detected!("avx2") {
             return;
         }
-        let mut a = cache(b"test key 000", Some(64), Default::default()).unwrap();
+        let mut a = cache(
+            b"test key 000",
+            Some(64),
+            Default::default(),
+            crate::randomx_core::cache::DEFAULT_SALT,
+        )
+        .unwrap();
         let pointer = a.words().as_ptr();
         for (i, key) in [b"test key 000".as_slice(), b"another seed"]
             .into_iter()

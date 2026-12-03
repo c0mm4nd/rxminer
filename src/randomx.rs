@@ -31,13 +31,34 @@ impl Dataset {
         huge_pages: bool,
         tuning: Tuning,
     ) -> Result<Self> {
+        Self::build_with_salt(
+            seed,
+            crate::job::Algorithm::default().salt(),
+            cores,
+            node,
+            stop,
+            huge_pages,
+            tuning,
+        )
+    }
+
+    pub(crate) fn build_with_salt(
+        seed: &[u8; 32],
+        salt: &'static [u8],
+        cores: &[Core],
+        node: Option<usize>,
+        stop: &AtomicBool,
+        huge_pages: bool,
+        tuning: Tuning,
+    ) -> Result<Self> {
         ensure!(!cores.is_empty(), "dataset initialization requires CPUs");
         static NOTICE: std::sync::Once = std::sync::Once::new();
         NOTICE.call_once(|| {
             crate::status!("[rx] {} backend, runtime AES and page selection", BACKEND)
         });
-        let dataset = backend::Dataset::build_with_tuning(
+        let dataset = backend::Dataset::build_with_salt(
             seed,
+            salt,
             cores.len(),
             stop,
             huge_pages,

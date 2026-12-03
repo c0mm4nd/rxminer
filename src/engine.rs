@@ -1,8 +1,8 @@
 use crate::{
     control::Control,
     counters::{Counters, Writer},
-    job::{Job, MAX_BLOB, NONCE_OFFSET},
-    randomx::{Dataset, Tuning, Vm},
+    job::{Algorithm, Job, MAX_BLOB},
+    randomx::{commitment, Dataset, Tuning, Vm},
     topology::{self, Core},
 };
 use anyhow::{ensure, Context, Result};
@@ -51,7 +51,7 @@ pub struct Engine {
     yield_cpu: bool,
     init_threads: Option<usize>,
     nonce_limit: u64,
-    seed: Option<[u8; 32]>,
+    dataset_key: Option<([u8; 32], Algorithm)>,
     nodes: Vec<Node>,
     workers: Vec<JoinHandle<()>>,
     running: Arc<AtomicBool>,
@@ -79,7 +79,7 @@ impl Engine {
             yield_cpu: true,
             init_threads: None,
             nonce_limit: 1u64 << 32,
-            seed: None,
+            dataset_key: None,
             nodes: Vec::new(),
             workers: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
@@ -121,20 +121,21 @@ impl Engine {
         ensure!(!self.control.stopped(), "engine is stopping");
         ensure!(!self.cores.is_empty(), "no worker CPUs selected");
         ensure!(
-            (NONCE_OFFSET + 4..=MAX_BLOB).contains(&job.blob.len()),
+            job.algorithm.valid_blob_len(job.blob.len()),
             "invalid job blob length"
         );
-        if self.seed != Some(job.seed) {
+        let dataset_key = (job.seed, job.algorithm);
+        if self.dataset_key != Some(dataset_key) {
             self.stop();
             let started = Instant::now();
-            self.nodes = match self.build_datasets(&job.seed) {
+            self.nodes = match self.build_datasets(&job) {
                 Ok(nodes) => nodes,
                 Err(error) if self.numa && !self.control.stopped() => {
                     crate::status!(
                         "[rx] NUMA initialization failed: {error:#}; falling back to one dataset"
                     );
                     self.numa = false;
-                    self.build_datasets(&job.seed)?
+                    self.build_datasets(&job)?
                 }
                 Err(error) => return Err(error),
             };
@@ -150,7 +151,7 @@ impl Engine {
                 anyhow::bail!("dataset promotion interrupted");
             }
             // Commit only after every worker has successfully created its VM.
-            self.seed = Some(job.seed);
+            self.dataset_key = Some(dataset_key);
             self.stats.nodes.store(self.nodes.len(), Ordering::Relaxed);
             self.stats.huge_datasets.store(
                 self.nodes
@@ -192,7 +193,7 @@ impl Engine {
         Ok(())
     }
 
-    fn build_datasets(&self, seed: &[u8; 32]) -> Result<Vec<Node>> {
+    fn build_datasets(&self, job: &Job) -> Result<Vec<Node>> {
         let mut groups: BTreeMap<Option<usize>, Vec<Core>> = BTreeMap::new();
         for core in &self.cores {
             groups
@@ -222,12 +223,20 @@ impl Engine {
                     thread::Builder::new()
                         .name(format!("rx-dataset-{node:?}"))
                         .spawn_scoped(scope, move || {
-                            Dataset::build_with_tuning(seed, &init, node, stop, huge_pages, tuning)
-                                .map(|dataset| Node {
-                                    node,
-                                    cores,
-                                    dataset: Arc::new(dataset),
-                                })
+                            Dataset::build_with_salt(
+                                &job.seed,
+                                job.algorithm.salt(),
+                                &init,
+                                node,
+                                stop,
+                                huge_pages,
+                                tuning,
+                            )
+                            .map(|dataset| Node {
+                                node,
+                                cores,
+                                dataset: Arc::new(dataset),
+                            })
                         })
                         .context("spawn dataset allocator")?,
                 );
@@ -348,7 +357,7 @@ impl Engine {
     pub fn stop(&mut self) {
         self.stop_workers();
         self.nodes.clear();
-        self.seed = None;
+        self.dataset_key = None;
         self.stats.nodes.store(0, Ordering::Relaxed);
         self.stats.huge_datasets.store(0, Ordering::Relaxed);
     }
@@ -377,14 +386,19 @@ struct Worker {
 }
 
 impl Worker {
-    fn report(&self, job: &Job, nonce: u32, hash: [u8; 32]) {
+    fn report(&self, job: &Job, nonce: u32, blob: &[u8], hash: [u8; 32]) {
+        let result = if job.algorithm.is_v2() {
+            commitment(blob, &hash)
+        } else {
+            hash
+        };
         if job.target == 0 {
             self.checksum.fetch_xor(
-                u64::from_le_bytes(hash[..8].try_into().unwrap()),
+                u64::from_le_bytes(result[..8].try_into().unwrap()),
                 Ordering::Relaxed,
             );
         }
-        if job.target != 0 && u64::from_le_bytes(hash[24..].try_into().unwrap()) < job.target {
+        if job.target != 0 && u64::from_le_bytes(result[24..].try_into().unwrap()) < job.target {
             (self.submit)(job, nonce, hash);
         }
     }
@@ -424,9 +438,15 @@ impl Worker {
             };
             if changed {
                 if pending {
-                    let hash = vm.last()?;
+                    let previous = pending_job.as_ref().unwrap();
+                    let hash = vm.last_version(previous.algorithm.is_v2())?;
                     self.counter.record();
-                    self.report(pending_job.as_ref().unwrap(), pending_nonce, hash);
+                    self.report(
+                        previous,
+                        pending_nonce,
+                        &buffers[current][..blob_size],
+                        hash,
+                    );
                     pending = false;
                     cursor += self.count as u64;
                 }
@@ -450,7 +470,7 @@ impl Worker {
                     buffers[1][..blob_size].copy_from_slice(&job.blob);
                     current = 0;
                     pending_nonce = job.nonce_at(cursor);
-                    buffers[0][NONCE_OFFSET..NONCE_OFFSET + 4]
+                    buffers[0][job.algorithm.nonce_range()]
                         .copy_from_slice(&pending_nonce.to_le_bytes());
                     vm.first(&buffers[0][..blob_size]);
                     pending = true;
@@ -468,28 +488,29 @@ impl Worker {
                 }
                 cursor += self.count as u64;
                 if cursor >= nonce_limit {
-                    let hash = vm.last()?;
+                    let hash = vm.last_version(job.algorithm.is_v2())?;
                     self.counter.record();
-                    self.report(job, pending_nonce, hash);
+                    self.report(job, pending_nonce, &buffers[current][..blob_size], hash);
                     pending = false;
                     break;
                 }
                 let next_nonce = job.nonce_at(cursor);
                 let next = 1 - current;
-                buffers[next][NONCE_OFFSET..NONCE_OFFSET + 4]
+                buffers[next][job.algorithm.nonce_range()]
                     .copy_from_slice(&next_nonce.to_le_bytes());
-                let hash = vm.next(&buffers[next][..blob_size])?;
+                let hash = vm.next_version(&buffers[next][..blob_size], job.algorithm.is_v2())?;
                 self.counter.record();
-                self.report(job, pending_nonce, hash);
+                self.report(job, pending_nonce, &buffers[current][..blob_size], hash);
                 current = next;
                 pending_nonce = next_nonce;
             }
             self.counter.flush();
         }
         if pending {
-            let hash = vm.last()?;
+            let job = pending_job.as_ref().unwrap();
+            let hash = vm.last_version(job.algorithm.is_v2())?;
             self.counter.record();
-            self.report(pending_job.as_ref().unwrap(), pending_nonce, hash);
+            self.report(job, pending_nonce, &buffers[current][..blob_size], hash);
         }
         Ok(())
     }
@@ -642,7 +663,7 @@ mod tests {
                 .iter()
                 .map(|(job, nonce, _)| {
                     let mut blob = job.blob.clone();
-                    blob[NONCE_OFFSET..NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
+                    blob[job.algorithm.nonce_range()].copy_from_slice(&nonce.to_le_bytes());
                     blob
                 })
                 .collect();
@@ -660,7 +681,7 @@ mod tests {
         let blobs: Vec<_> = (0..limit)
             .map(|nonce: u32| {
                 let mut blob = job.blob.clone();
-                blob[NONCE_OFFSET..NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
+                blob[job.algorithm.nonce_range()].copy_from_slice(&nonce.to_le_bytes());
                 blob
             })
             .collect();
@@ -746,7 +767,7 @@ mod tests {
                 .iter()
                 .map(|(nonce, _)| {
                     let mut blob = job.blob.clone();
-                    blob[NONCE_OFFSET..NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
+                    blob[job.algorithm.nonce_range()].copy_from_slice(&nonce.to_le_bytes());
                     blob
                 })
                 .collect();
@@ -778,7 +799,9 @@ mod tests {
             Arc::new(|_, _, _| {}),
         );
         assert!(engine.install(Arc::new(Job::benchmark([0; 32]))).is_err());
-        assert!(engine.workers.is_empty() && engine.nodes.is_empty() && engine.seed.is_none());
+        assert!(
+            engine.workers.is_empty() && engine.nodes.is_empty() && engine.dataset_key.is_none()
+        );
         assert!(!engine.running.load(Ordering::Acquire));
         assert!(control.stopped() && control.error().is_some());
         assert_eq!(engine.stats.threads.load(Ordering::Relaxed), 0);
@@ -807,7 +830,9 @@ mod tests {
         }
         assert!(control.stopped(), "worker panic did not reach coordinator");
         engine.stop();
-        assert!(engine.workers.is_empty() && engine.nodes.is_empty() && engine.seed.is_none());
+        assert!(
+            engine.workers.is_empty() && engine.nodes.is_empty() && engine.dataset_key.is_none()
+        );
         assert_eq!(engine.stats.hashes(), callbacks.load(Ordering::Relaxed));
         assert!(engine.stats.hashes() > 0);
         assert!(control.error().unwrap().contains("panicked"));

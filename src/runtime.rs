@@ -330,6 +330,9 @@ fn run_session(
         };
         let mut current = options.clone();
         current.pool = options.pools.get(pool).cloned();
+        if let Some(pool) = &current.pool {
+            current.profile.clone_from(&pool.profile);
+        }
         if options.verbose {
             crate::status!(
                 "[runtime] pool {}/{}; mode {:?}; {} initialization thread limit",

@@ -3,7 +3,7 @@ use crate::{
     control::Control,
     engine::{Engine, EngineStats, ShareFn},
     http,
-    job::Job,
+    job::{Algorithm, Job},
     stratum::{Client, ClientState},
     topology,
 };
@@ -22,13 +22,15 @@ use std::{
 pub const DEV_ADDRESS: &str = "46fca3jxDH5RxoRkAg2DcCPYWyMGFLYQgRZrYTR7qyd2GLqLq8hvSiMSRQ5YWcZ5QBfYB1nCBb2J2aiww7bP7YHC21wZecJ";
 
 struct Status {
+    algorithm: Algorithm,
     started: Instant,
     engine: Arc<EngineStats>,
     user: Arc<ClientState>,
     dev: Arc<ClientState>,
     dev_phase: AtomicBool,
     paused: AtomicBool,
-    fee: bool,
+    fee_percent: &'static str,
+    dev_address: Option<String>,
     pool_url: String,
     samples: Mutex<VecDeque<(Instant, u64)>>,
 }
@@ -75,19 +77,21 @@ impl Status {
             200,
             match path {
                 "/" => {
-                    json!({"name":"RxMiner","version":version,"algorithm":"rx/0","endpoints":["/summary","/hashrates","/shares"]})
+                    json!({"name":"RxMiner","version":version,"algorithm":self.algorithm.name(),"endpoints":["/summary","/hashrates","/shares"]})
                 }
                 "/hashrates" => self.rates(),
                 "/shares" => json!({"user":self.user.shares(),"dev":self.dev.shares()}),
-                "/summary" => json!({"name":"RxMiner","version":version,"algorithm":"rx/0",
+                "/summary" => {
+                    json!({"name":"RxMiner","version":version,"algorithm":self.algorithm.name(),
                 "uptime":self.started.elapsed().as_secs_f64(), "hashes":self.engine.hashes(), "paused":self.paused.load(Ordering::Acquire),
                 "hashrate":self.rates(), "shares":self.user.shares(), "dev_shares":self.dev.shares(),
                 "threads":self.engine.threads.load(Ordering::Relaxed), "nodes":self.engine.nodes.load(Ordering::Relaxed),
                 "huge_pages":{"size_kib":2048,"datasets":self.engine.huge_datasets.load(Ordering::Relaxed),"giga_datasets":self.engine.giga_datasets.load(Ordering::Relaxed),"scratchpads":self.engine.huge_workers.load(Ordering::Relaxed)},
-                "dev_fee":{"percent":if self.fee {"<1%"} else {"0%"}, "phase":if self.dev_phase.load(Ordering::Relaxed) {"dev"} else {"user"}, "address":DEV_ADDRESS},
+                "dev_fee":{"percent":self.fee_percent, "phase":if self.dev_phase.load(Ordering::Relaxed) {"dev"} else {"user"}, "address":self.dev_address},
                 "pool":{"url":self.pool_url,"connected":self.user.connected.load(Ordering::Acquire)},
                 "dev_pool":{"url":self.dev.endpoint.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                    "connected":self.dev.connected.load(Ordering::Acquire)}}),
+                    "connected":self.dev.connected.load(Ordering::Acquire)}})
+                }
                 _ => return (404, json!({"error":"not found","path":path})),
             },
         )
@@ -202,7 +206,7 @@ fn api_response(
             200,
             json!({"id":"rxminer","worker_id":options.pool.as_ref().map(|p| &p.rig_id),
             "version":env!("CARGO_PKG_VERSION"),"kind":"miner","ua":concat!("RxMiner/", env!("CARGO_PKG_VERSION")),
-            "algo":"rx/0","uptime":status.started.elapsed().as_secs(),"paused":status.paused.load(Ordering::Acquire),
+            "algo":status.algorithm.name(),"uptime":status.started.elapsed().as_secs(),"paused":status.paused.load(Ordering::Acquire),
             "hashrate":{"total":[status.rate(10),status.rate(60),status.rate(900)]},
             "results":{"hashes_total":status.engine.hashes(),"shares_good":status.user.accepted.load(Ordering::Relaxed),
                 "shares_total":status.user.submitted.load(Ordering::Relaxed)},
@@ -245,7 +249,12 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
     )?;
     ensure!(!cores.is_empty(), "no usable CPU cores found");
     let numa = topology::use_numa(&cores, options.numa, topology::available_memory());
-    crate::status!("RxMiner {} / rx/0", env!("CARGO_PKG_VERSION"));
+    let algorithm = options.algorithm();
+    crate::status!(
+        "RxMiner {} / {}",
+        env!("CARGO_PKG_VERSION"),
+        algorithm.name()
+    );
     crate::status!("CPU: {}", topology::summary(&cores));
     crate::status!(
         "NUMA: {}, THP: {}",
@@ -259,6 +268,7 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
     let mut user = None;
     let mut dev = None;
     let mut fee = None;
+    let mut dev_address = None;
     if let Some(pool) = &options.pool {
         crate::status!("pool: {}", pool.address.url);
         crate::status!("user: {}", pool.user);
@@ -282,9 +292,10 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
                 .as_ref()
                 .map_or_else(|| "none (direct)".into(), |proxy| proxy.label())
         );
-        crate::status!("dev fee: <1%");
-        fee = Some(FeeSchedule::new()?);
         let dev_pools = crate::developer::pools(&options)?;
+        dev_address = dev_pools.first().map(|pool| pool.user.clone());
+        fee = Some(FeeSchedule::new(algorithm)?);
+        crate::status!("dev fee: {}", FeeSchedule::percent(algorithm));
         user = Some(Client::start(pool.clone(), false, control.clone())?);
         dev = Some(Client::start_developer(dev_pools, control.clone())?);
     }
@@ -339,13 +350,17 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
         engine = engine.with_nonce_limit(limit);
     }
     let status = Arc::new(Status {
+        algorithm,
         started,
         engine: engine.stats.clone(),
         user: user_state.clone(),
         dev: dev_state.clone(),
         dev_phase: AtomicBool::new(fee.is_some()),
         paused: AtomicBool::new(false),
-        fee: fee.is_some(),
+        fee_percent: fee
+            .as_ref()
+            .map_or("0%", |_| FeeSchedule::percent(algorithm)),
+        dev_address,
         pool_url: options
             .pool
             .as_ref()
@@ -371,7 +386,10 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
         None
     };
     if let Some(benchmark) = options.benchmark {
-        engine.install(Arc::new(Job::benchmark(options.seed)))?;
+        engine.install(Arc::new(Job::benchmark_with_algorithm(
+            options.seed,
+            algorithm,
+        )))?;
         status.sample();
         let start = Instant::now();
         let mut last_print = start;
@@ -417,7 +435,7 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
             }
         }
     } else {
-        let mut schedule = fee.unwrap();
+        let mut schedule = fee.expect("pool mining requires a developer fee schedule");
         let first_job = loop {
             ensure!(!control.stopped(), "pool job unavailable");
             if let Some(job) = selected_job(&user_state, &dev_state, true) {
@@ -471,7 +489,7 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
             };
             status.dev_phase.store(next.dev, Ordering::Relaxed);
             if resumed || !Arc::ptr_eq(&next, &active) {
-                let rebuilding = next.seed != active.seed;
+                let rebuilding = next.seed != active.seed || next.algorithm != active.algorithm;
                 let started = Instant::now();
                 engine.install(next.clone())?;
                 if rebuilding {
@@ -513,7 +531,7 @@ fn selected_job(user: &ClientState, dev: &ClientState, dev_window: bool) -> Opti
         if let Some(dev) = dev.job.load_full() {
             // Reuse the current dataset. Never rebuild it for an independent
             // developer pool that has not reached the user's epoch yet.
-            if dev.seed == user.seed {
+            if dev.seed == user.seed && dev.algorithm == user.algorithm {
                 return Some(dev);
             }
         }
@@ -529,19 +547,27 @@ struct FeeSchedule {
     deadline: Instant,
 }
 impl FeeSchedule {
-    fn new() -> Result<Self> {
-        #[cfg(feature = "test-dev-fee")]
-        let (fraction, cycle) = (0.009, 5.0);
-        #[cfg(not(feature = "test-dev-fee"))]
-        let (fraction, cycle) = {
+    fn percent(algorithm: Algorithm) -> &'static str {
+        match algorithm {
+            Algorithm::Zecnero2 => "0.9%",
+            Algorithm::Monero => "<1%",
+        }
+    }
+
+    fn new(algorithm: Algorithm) -> Result<Self> {
+        let cycle = if cfg!(feature = "test-dev-fee") {
+            5.0
+        } else {
+            600.0
+        };
+        let fraction = if cfg!(feature = "test-dev-fee") || algorithm == Algorithm::Zecnero2 {
+            0.009
+        } else {
             use anyhow::Context as _;
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).context("get OS randomness")?;
             // 53 random bits give a value in [0, 1), then convert percent to fraction.
-            (
-                (u64::from_le_bytes(random) >> 11) as f64 / (1u64 << 53) as f64 / 100.0,
-                600.0,
-            )
+            (u64::from_le_bytes(random) >> 11) as f64 / (1u64 << 53) as f64 / 100.0
         };
         Ok(Self {
             dev_window: Duration::from_secs_f64(cycle * fraction),

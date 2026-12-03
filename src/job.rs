@@ -1,11 +1,65 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use std::ops::Range;
 
 pub const NONCE_OFFSET: usize = 39;
 pub const MAX_BLOB: usize = 1024;
+pub(crate) const ZECNERO_BLOB_SIZE: usize = 140;
+const ZECNERO_NONCE_OFFSET: usize = 108;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Algorithm {
+    #[default]
+    Monero,
+    Zecnero2,
+}
+
+impl Algorithm {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "rx/0" | "rx" => Ok(Self::Monero),
+            "rx/zecnero2" => Ok(Self::Zecnero2),
+            _ => bail!("unsupported algorithm {value}"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Monero => "rx/0",
+            Self::Zecnero2 => "rx/zecnero2",
+        }
+    }
+
+    pub fn salt(self) -> &'static [u8] {
+        match self {
+            Self::Monero => b"RandomX\x03",
+            Self::Zecnero2 => b"ZecneroRX\x01",
+        }
+    }
+
+    pub fn is_v2(self) -> bool {
+        self == Self::Zecnero2
+    }
+
+    pub fn nonce_range(self) -> Range<usize> {
+        let offset = match self {
+            Self::Monero => NONCE_OFFSET,
+            Self::Zecnero2 => ZECNERO_NONCE_OFFSET,
+        };
+        offset..offset + 4
+    }
+
+    pub(crate) fn valid_blob_len(self, len: usize) -> bool {
+        match self {
+            Self::Monero => (NONCE_OFFSET + 4..=MAX_BLOB).contains(&len),
+            Self::Zecnero2 => len == ZECNERO_BLOB_SIZE,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Job {
+    pub algorithm: Algorithm,
     pub id: String,
     pub blob: Vec<u8>,
     pub seed: [u8; 32],
@@ -24,19 +78,15 @@ struct WireJob {
     target: String,
     #[serde(default)]
     height: u64,
-    #[serde(default = "algorithm")]
-    algo: String,
-}
-
-fn algorithm() -> String {
-    "rx/0".into()
+    algo: Option<String>,
 }
 
 impl Job {
-    // Difficulty/height updates do not create new nonce work. Session, seed,
-    // stream, job ID and blob do: never reuse progress across those boundaries.
+    // Difficulty/height updates do not create new nonce work. Changes to the
+    // algorithm, session, seed, stream, job ID or blob start fresh work.
     pub(crate) fn same_work(&self, other: &Self) -> bool {
         self.nicehash == other.nicehash
+            && self.algorithm == other.algorithm
             && self.session == other.session
             && self.dev == other.dev
             && self.seed == other.seed
@@ -45,17 +95,42 @@ impl Job {
     }
 
     pub fn parse(value: serde_json::Value, dev: bool, session: u64) -> Result<Self> {
+        Self::parse_with_algorithm(value, dev, session, None)
+    }
+
+    pub(crate) fn parse_with_algorithm(
+        value: serde_json::Value,
+        dev: bool,
+        session: u64,
+        expected: Option<Algorithm>,
+    ) -> Result<Self> {
         let wire: WireJob = serde_json::from_value(value).context("invalid job fields")?;
-        ensure!(wire.algo == "rx/0", "unsupported algorithm {}", wire.algo);
+        let algorithm = wire
+            .algo
+            .as_deref()
+            .map(Algorithm::parse)
+            .transpose()?
+            .or(expected)
+            .unwrap_or_default();
+        if let Some(expected) = expected {
+            ensure!(
+                algorithm == expected,
+                "pool sent {}, expected {}",
+                algorithm.name(),
+                expected.name()
+            );
+        }
         ensure!(!wire.job_id.is_empty(), "empty job id");
         let blob = hex::decode(wire.blob).context("invalid job blob")?;
         ensure!(
-            (NONCE_OFFSET + 4..=MAX_BLOB).contains(&blob.len()),
-            "invalid blob length"
+            algorithm.valid_blob_len(blob.len()),
+            "invalid {} blob length",
+            algorithm.name()
         );
         let seed = decode_seed(&wire.seed_hash)?;
         let target = parse_target(&wire.target)?;
         Ok(Self {
+            algorithm,
             id: wire.job_id,
             blob,
             seed,
@@ -68,11 +143,7 @@ impl Job {
     }
 
     pub fn nonce_base(&self) -> u32 {
-        u32::from_le_bytes(
-            self.blob[NONCE_OFFSET..NONCE_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        )
+        u32::from_le_bytes(self.blob[self.algorithm.nonce_range()].try_into().unwrap())
     }
 
     pub fn nonce_limit(&self) -> u64 {
@@ -93,10 +164,21 @@ impl Job {
     }
 
     pub fn benchmark(seed: [u8; 32]) -> Self {
-        let mut blob = vec![0x42; 76];
-        blob[0] = 0x0c;
-        blob[NONCE_OFFSET..NONCE_OFFSET + 4].fill(0);
+        Self::benchmark_with_algorithm(seed, Algorithm::default())
+    }
+
+    pub fn benchmark_with_algorithm(seed: [u8; 32], algorithm: Algorithm) -> Self {
+        let mut blob = match algorithm {
+            Algorithm::Monero => vec![0x42; 76],
+            Algorithm::Zecnero2 => vec![0x42; ZECNERO_BLOB_SIZE],
+        };
+        blob[0] = match algorithm {
+            Algorithm::Monero => 0x0c,
+            Algorithm::Zecnero2 => 0x04,
+        };
+        blob[algorithm.nonce_range()].fill(0);
         Self {
+            algorithm,
             id: "benchmark".into(),
             blob,
             seed,
@@ -168,6 +250,23 @@ mod tests {
         assert!(Job::parse(value.clone(), false, 1).is_err());
         value["blob"] = "42".repeat(76).into();
         value["seed_hash"] = "00".into();
+        assert!(Job::parse(value, false, 1).is_err());
+    }
+
+    #[test]
+    fn zecnero_jobs_require_a_full_header_prefix() {
+        let mut value = serde_json::json!({"job_id":"a", "blob":"42".repeat(140),
+            "seed_hash":"00".repeat(32), "target":"ffffffffffffffff", "algo":"rx/zecnero2"});
+        assert_eq!(
+            Job::parse(value.clone(), false, 1).unwrap().algorithm,
+            Algorithm::Zecnero2
+        );
+        assert!(
+            Job::parse_with_algorithm(value.clone(), false, 1, Some(Algorithm::Monero)).is_err()
+        );
+        value["blob"] = "42".repeat(139).into();
+        assert!(Job::parse(value.clone(), false, 1).is_err());
+        value["blob"] = "42".repeat(141).into();
         assert!(Job::parse(value, false, 1).is_err());
     }
 }

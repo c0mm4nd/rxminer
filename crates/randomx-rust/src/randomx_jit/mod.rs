@@ -33,7 +33,21 @@ pub fn new_cache_with_policy(
     argon2: Option<u32>,
     policy: Policy,
 ) -> Result<Cache, crate::randomx_core::cache::CacheError> {
-    argon2::cache(key, argon2, policy)
+    new_cache_with_salt(
+        key,
+        argon2,
+        policy,
+        crate::randomx_core::cache::DEFAULT_SALT,
+    )
+}
+
+pub(crate) fn new_cache_with_salt(
+    key: &[u8],
+    argon2: Option<u32>,
+    policy: Policy,
+    salt: &'static [u8],
+) -> Result<Cache, crate::randomx_core::cache::CacheError> {
+    argon2::cache(key, argon2, policy, salt)
 }
 
 #[derive(Clone, Copy, Debug)]

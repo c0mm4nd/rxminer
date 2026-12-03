@@ -86,8 +86,8 @@ namespace randomx {
 	template<class Allocator>
 	void deallocCache(randomx_cache* cache);
 
-	void initCache(randomx_cache*, const void*, size_t);
-	void initCacheCompile(randomx_cache*, const void*, size_t);
+	void initCache(randomx_cache*, const void*, size_t, const uint8_t*, uint32_t);
+	void initCacheCompile(randomx_cache*, const void*, size_t, const uint8_t*, uint32_t);
 	void initDatasetItem(randomx_cache* cache, uint8_t* out, uint64_t blockNumber);
 	void initDataset(randomx_cache* cache, uint8_t* dataset, uint32_t startBlock, uint32_t endBlock);
 

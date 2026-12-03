@@ -298,7 +298,13 @@ mod tests {
         if !std::is_x86_feature_detected!("ssse3") {
             return;
         }
-        let mut a = cache(b"test key 000", Some(32), Default::default()).unwrap();
+        let mut a = cache(
+            b"test key 000",
+            Some(32),
+            Default::default(),
+            crate::randomx_core::cache::DEFAULT_SALT,
+        )
+        .unwrap();
         let pointer = a.words().as_ptr();
         for (i, key) in [b"test key 000".as_slice(), b"another seed"]
             .into_iter()

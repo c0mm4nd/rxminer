@@ -68,7 +68,7 @@ namespace randomx {
 	template void deallocCache<DefaultAllocator>(randomx_cache* cache);
 	template void deallocCache<LargePageAllocator>(randomx_cache* cache);
 
-	void initCache(randomx_cache* cache, const void* key, size_t keySize) {
+	void initCache(randomx_cache* cache, const void* key, size_t keySize, const uint8_t* salt, uint32_t saltSize) {
 		uint32_t memory_blocks, segment_length;
 		argon2_instance_t instance;
 		argon2_context context;
@@ -77,8 +77,8 @@ namespace randomx {
 		context.outlen = 0;
 		context.pwd = CONST_CAST(uint8_t *)key;
 		context.pwdlen = (uint32_t)keySize;
-		context.salt = CONST_CAST(uint8_t *)RANDOMX_ARGON_SALT;
-		context.saltlen = (uint32_t)randomx::ArgonSaltSize;
+		context.salt = CONST_CAST(uint8_t *)salt;
+		context.saltlen = saltSize;
 		context.secret = NULL;
 		context.secretlen = 0;
 		context.ad = NULL;
@@ -139,8 +139,8 @@ namespace randomx {
 		}
 	}
 
-	void initCacheCompile(randomx_cache* cache, const void* key, size_t keySize) {
-		initCache(cache, key, keySize);
+	void initCacheCompile(randomx_cache* cache, const void* key, size_t keySize, const uint8_t* salt, uint32_t saltSize) {
+		initCache(cache, key, keySize, salt, saltSize);
 		cache->jit->enableWriting();
 		cache->jit->generateSuperscalarHash(cache->programs, cache->reciprocalCache);
 		cache->jit->generateDatasetInitCode();

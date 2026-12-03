@@ -32,6 +32,7 @@ pub(crate) mod argon2 {
         key: &[u8],
         force: Option<u32>,
         policy: crate::randomx_memory::Policy,
+        salt: &'static [u8],
     ) -> Result<Cache, CacheError> {
         if !available(force) {
             return Err(CacheError::Backend(std::io::Error::other(
@@ -41,7 +42,7 @@ pub(crate) mod argon2 {
         u32::try_from(key.len()).map_err(|_| CacheError::KeyTooLong)?;
         let memory = crate::randomx_memory::Mapped::<[u64; 128]>::new(CACHE_SIZE / 1024, policy)
             .map_err(CacheError::Backend)?;
-        Cache::with_memory(key, memory.into_memory(), fill_memory)
+        Cache::with_salt(key, memory.into_memory(), fill_memory, salt)
     }
 }
 mod emitter;
@@ -70,7 +71,21 @@ pub fn new_cache_with_policy(
     argon2: Option<u32>,
     policy: Policy,
 ) -> Result<Cache, crate::randomx_core::cache::CacheError> {
-    argon2::cache(key, argon2, policy)
+    new_cache_with_salt(
+        key,
+        argon2,
+        policy,
+        crate::randomx_core::cache::DEFAULT_SALT,
+    )
+}
+
+pub(crate) fn new_cache_with_salt(
+    key: &[u8],
+    argon2: Option<u32>,
+    policy: Policy,
+    salt: &'static [u8],
+) -> Result<Cache, crate::randomx_core::cache::CacheError> {
+    argon2::cache(key, argon2, policy, salt)
 }
 
 #[derive(Clone, Copy, Debug)]

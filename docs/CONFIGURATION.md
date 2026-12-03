@@ -10,7 +10,8 @@ RxMiner uses familiar `pools`, `cpu`, `randomx`, `http`, and logging options.
 CLI values override JSON. Start from [config.example.json](../config.example.json)
 and validate with `rxminer -c config.json --dry-run`. Validation does not connect
 to pools, allocate datasets, or write MSRs. TLS server certificates are checked
-when configured. Mining uses `rx/0`; see [platform support](PLATFORMS.md) for OS-specific capabilities.
+when configured. Mining defaults to Monero `rx/0` and also supports Zecnero
+`rx/zecnero2`. See [platform support](PLATFORMS.md) for OS-specific capabilities.
 
 Option names follow the [CLI reference](https://xmrig.com/docs/miner/command-line-options)
 and [CPU configuration reference](https://xmrig.com/docs/miner/config/cpu).
@@ -22,8 +23,8 @@ identical automatic CPU selection or identical API responses in other miners.
 | CLI | JSON | Behavior |
 | --- | --- | --- |
 | `-o`, `--url` | `pools[].url` | Host:port or Stratum URL; default port 3333 |
-| `-a`, `--algo` | `pools[].algo` | `rx/0`, with `rx` alias |
-| `--coin` | `pools[].coin` | `monero` or `xmr` |
+| `-a`, `--algo` | `pools[].algo` | `rx/0` (alias `rx`) or `rx/zecnero2` |
+| `--coin` | `pools[].coin` | `monero` or `xmr` selects `rx/0`; `zecnero` or `zmr` selects `rx/zecnero2` |
 | `-u`, `--user` | `pools[].user` | Username or wallet |
 | `-p`, `--pass` | `pools[].pass` | Password; default `x` |
 | `-O`, `--userpass` | User and password | `USER:PASS`; excludes separate `-u`/`-p` |
@@ -48,8 +49,12 @@ up later. TLS verification remains in
 effect during retries; connection errors are logged rather than terminating
 the miner after a temporary outage.
 NiceHash support can also be negotiated by the login response.
-Share submissions include `algo: "rx/0"` when the server advertises the `algo`
-extension. Negotiated capabilities are reset on reconnect.
+Share submissions include the job's `algo` when the server advertises the `algo`
+extension. Negotiated capabilities are reset on reconnect. Zecnero uses a 0.9%
+developer time allocation with a separate login at the active pool. The fee
+login follows the user's payout network and address type. Pool account names
+use the mainnet Orchard address by default. The HTTP summary reports the
+selected fee address and the current developer connection.
 
 When keepalive is enabled, RxMiner sends `keepalived` over the pool connection
 and waits up to 15 seconds for a reply with the same request ID. An unanswered
@@ -169,7 +174,8 @@ where supported; Apple Silicon retains its OS-managed MAP_JIT allocation.
 on x86-64. Other architectures retain their native template policy and accept
 only the default value 1.
 
-Profiles select `cpu["rx/0"]`, then `cpu.rx`, then `cpu["*"]`. Entries can be
+Profiles select `cpu["rx/0"]` or `cpu["rx/zecnero2"]` for the selected algorithm,
+then fall back to `cpu.rx` and `cpu["*"]`. Entries can be
 CPU IDs (`-1` means unbound), `[1, CPU_ID]` pairs, or an object containing
 `threads`, `intensity: 1` and `affinity`. Profile names can reference other profiles:
 
@@ -271,12 +277,13 @@ are not interchangeable with other miners' benchmark results.
 timed test; checksum verification requires an exact-count test. Benchmarks have
 no pool connection. Online `submit` and remote-ID `verify`
 options are removed, with no calls to an external benchmark service.
+Use `--algo rx/zecnero2` or `benchmark.algo` to benchmark Zecnero.
 
 ## Remaining implementation work
 
 These features are still unavailable and must not be treated as implemented:
 
-- GPU backends, Windows ARM64 validation, and algorithms other than `rx/0`.
+- GPU backends, Windows ARM64 validation, and algorithms other than `rx/0` and `rx/zecnero2`.
 - Non-Linux NUMA placement and Windows multi-group CPU discovery; see [platform support](PLATFORMS.md).
 - Daemon RPC mining and self-select/origin submission.
 - Cache QoS, named assembly kernels, and SSE2/XOP/AVX-512 Argon2 kernels.
