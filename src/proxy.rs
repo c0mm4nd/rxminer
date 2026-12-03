@@ -38,7 +38,7 @@ impl PoolAddress {
         ensure!(
             matches!(
                 url.scheme(),
-                "stratum+ssl" | "stratum+tls" | "stratum+tcp" | "stratum"
+                "stratum+ssl" | "stratum+tls" | "stratum+tcps" | "stratum+tcp" | "stratum"
             ),
             "unsupported pool scheme"
         );
@@ -56,7 +56,7 @@ impl PoolAddress {
             url: text,
             host: host(&url)?,
             port,
-            tls: matches!(url.scheme(), "stratum+ssl" | "stratum+tls"),
+            tls: matches!(url.scheme(), "stratum+ssl" | "stratum+tls" | "stratum+tcps"),
         })
     }
 

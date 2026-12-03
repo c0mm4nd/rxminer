@@ -1,7 +1,8 @@
 use crate::{
+    bitcoin_stratum,
     config::PoolOptions,
     control::Control,
-    job::{Algorithm, Job, ZECNERO_BLOB_SIZE},
+    job::{Algorithm, Job, MAX_BLOB},
     proxy,
     randomx::commitment,
 };
@@ -78,13 +79,16 @@ impl Submitter {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let (result, randomx_hash) = if job.algorithm.is_v2() {
-            let Ok(mut blob) = <[u8; ZECNERO_BLOB_SIZE]>::try_from(job.blob.as_slice()) else {
+        let (result, randomx_hash) = if job.algorithm.uses_commitment() {
+            if !job.algorithm.valid_blob_len(job.blob.len()) {
                 self.state.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
-            };
+            }
+            let mut buffer = [0; MAX_BLOB];
+            let blob = &mut buffer[..job.blob.len()];
+            blob.copy_from_slice(&job.blob);
             blob[job.algorithm.nonce_range()].copy_from_slice(&nonce.to_le_bytes());
-            (commitment(&blob, &hash), Some(hash))
+            (commitment(blob, &hash), Some(hash))
         } else {
             (hash, None)
         };
@@ -417,27 +421,36 @@ fn session_loop(
     state.algo.store(false, Ordering::Relaxed);
     state.keepalive.store(false, Ordering::Relaxed);
     let mut transport = Transport::connect(options, stop, control, dev)?;
-    transport.send(json!({"id":1,"jsonrpc":"2.0","method":"login","params":{
-        "login":options.user, "pass":options.pass, "rigid":options.rig_id,
-        "agent":options.user_agent, "algo":[options.algorithm.name()]}}))?;
+    let mut bitcoin = options
+        .algorithm
+        .bitcoin_stratum()
+        .then(|| bitcoin_stratum::Session::new(options.algorithm, session));
+    if bitcoin.is_some() {
+        transport
+            .send(json!({"id":1,"method":"mining.subscribe","params":[options.user_agent]}))?;
+    } else {
+        transport.send(json!({"id":1,"jsonrpc":"2.0","method":"login","params":{
+            "login":options.user, "pass":options.pass, "rigid":options.rig_id,
+            "agent":options.user_agent, "algo":[options.algorithm.name()]}}))?;
+    }
     let mut login_id: Option<String> = None;
     let mut last_keepalive = Instant::now();
     let login_deadline = last_keepalive + Duration::from_secs(10);
     let mut activity = SessionActivity::new(last_keepalive);
-    let mut next_id = 2u64;
+    let mut next_id = if bitcoin.is_some() { 3 } else { 2 };
     let mut buffer = Vec::new();
     let result = (|| -> Result<()> {
         while !stop.stopped() && !control.stopped() {
             ensure!(
-                login_id.is_some() || Instant::now() < login_deadline,
+                state.connected.load(Ordering::Relaxed) || Instant::now() < login_deadline,
                 "pool login timed out"
             );
-            let keepalive = if activity.keepalive_rejected {
+            let keepalive = if bitcoin.is_some() || activity.keepalive_rejected {
                 0
             } else {
                 keepalive_interval(options, state)
             };
-            if login_id.is_some() {
+            if state.connected.load(Ordering::Relaxed) {
                 activity.check(Instant::now(), keepalive)?;
             }
             let mut chunk = [0; 32768];
@@ -465,22 +478,63 @@ fn session_loop(
                 if !line.iter().all(u8::is_ascii_whitespace) {
                     let message: Value =
                         serde_json::from_slice(line).context("invalid pool JSON")?;
-                    handle_message(
-                        message,
-                        (dev, options.nicehash, options.algorithm),
-                        session,
-                        state,
-                        &mut login_id,
-                        &mut activity,
-                    )?;
+                    if let Some(bitcoin) = &mut bitcoin {
+                        if let Some(method) = message["method"].as_str() {
+                            bitcoin.notify(method, &message["params"])?;
+                        } else {
+                            match message["id"].as_u64().context("invalid response id")? {
+                                1 => {
+                                    ensure!(
+                                        message["error"].is_null(),
+                                        "pool rejected subscription: {}",
+                                        message["error"]
+                                    );
+                                    bitcoin.subscribed(&message["result"])?;
+                                    transport.send(json!({"id":2,"method":"mining.authorize",
+                                        "params":[options.user,options.pass]}))?;
+                                }
+                                2 => {
+                                    ensure!(
+                                        message["result"] == true && message["error"].is_null(),
+                                        "pool rejected authorization: {}",
+                                        message["error"]
+                                    );
+                                    bitcoin.authorize();
+                                }
+                                _ => handle_message(
+                                    message,
+                                    (dev, false, options.algorithm),
+                                    session,
+                                    state,
+                                    &mut login_id,
+                                    &mut activity,
+                                )?,
+                            }
+                        }
+                        if let Some(job) = bitcoin.take_job()? {
+                            state.job.store(Some(Arc::new(job)));
+                            if !state.connected.swap(true, Ordering::AcqRel) {
+                                crate::status!("[net] user login accepted");
+                            }
+                        }
+                    } else {
+                        handle_message(
+                            message,
+                            (dev, options.nicehash, options.algorithm),
+                            session,
+                            state,
+                            &mut login_id,
+                            &mut activity,
+                        )?;
+                    }
                     activity.last_message = Instant::now();
                 }
                 consumed = end + 1;
             }
             buffer.drain(..consumed);
-            let Some(login_id) = &login_id else {
+            if !state.connected.load(Ordering::Relaxed) {
                 continue;
-            };
+            }
             if stop.stopped() || control.stopped() {
                 break;
             }
@@ -499,13 +553,22 @@ fn session_loop(
                     continue;
                 }
                 let id = next_id;
+                let request = if let Some(bitcoin) = &bitcoin {
+                    bitcoin.submit(id, &options.user, &share.job_id, share.nonce)
+                } else {
+                    login_id
+                        .as_ref()
+                        .map(|login_id| share_request(id, login_id, &share, state))
+                };
+                let Some(request) = request else {
+                    state.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
                 next_id += 1;
                 let queued_for = share.queued_at.elapsed();
-                transport
-                    .send(share_request(id, login_id, &share, state))
-                    .inspect_err(|_| {
-                        state.dropped.fetch_add(1, Ordering::Relaxed);
-                    })?;
+                transport.send(request).inspect_err(|_| {
+                    state.dropped.fetch_add(1, Ordering::Relaxed);
+                })?;
                 activity.pending.insert(
                     id,
                     PendingShare {
@@ -585,7 +648,7 @@ fn handle_message(
         .get("id")
         .and_then(Value::as_u64)
         .context("invalid response id")?;
-    let failed = message.get("error").is_some_and(|error| !error.is_null());
+    let failed = !message["error"].is_null() || message["result"] == false;
     if id == 1 {
         ensure!(!failed, "pool rejected login: {}", message["error"]);
         let result = &message["result"];
@@ -837,6 +900,130 @@ mod tests {
         client.stop();
         release.send(()).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn bitcoin_stratum_subscribes_reassembles_work_and_submits() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = Options::from_cli(Cli::parse_from([
+            "rxminer",
+            "-o",
+            &listener.local_addr().unwrap().to_string(),
+            "-u",
+            "test-wallet",
+            "-a",
+            "rx/north",
+            "--no-proxy",
+        ]))
+        .unwrap();
+        let control = Control::new(Arc::new(AtomicBool::new(false)));
+        let mut client = Client::start(options.pool.unwrap(), false, control).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut peer = BufReader::new(socket);
+        let read = |peer: &mut BufReader<TcpStream>| -> Value {
+            let mut line = String::new();
+            peer.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let subscribe = read(&mut peer);
+        assert_eq!(subscribe["method"], "mining.subscribe");
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":subscribe["id"],"result":[[],"0102",3]})
+        )
+        .unwrap();
+        let authorize = read(&mut peer);
+        assert_eq!(authorize["method"], "mining.authorize");
+        assert_eq!(authorize["params"][0], "test-wallet");
+
+        // IronPool may send jobs and seed notifications before the auth response.
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":null,"method":"mining.set_difficulty","params":[0.0001]})
+        )
+        .unwrap();
+        writeln!(peer.get_mut(), "{}", json!({"id":null,"method":"mining.notify","params":[
+            "job", "01020304".repeat(8), "00", "ff", [], "20000000", "1e00ffff", "01020304", true
+        ]})).unwrap();
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":null,"method":"mining.set_randomx_seed","params":[
+                format!("01{}", "00".repeat(31)), 2048
+            ]})
+        )
+        .unwrap();
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":authorize["id"],"result":true})
+        )
+        .unwrap();
+
+        await_condition(|| client.state.connected.load(Ordering::Acquire));
+        let job = client.state.job.load_full().unwrap();
+        assert_eq!(job.seed[31], 1);
+        assert_eq!(
+            hex::encode(&job.blob),
+            concat!(
+                "000000200403020104030201040302010403020104030201040302010403020104030201",
+                "2fb2f1f105489116f37c90cab7de4994f496ac77976a120a2a7811ac09ca51f4",
+                "04030201ffff001e00000000"
+            )
+        );
+        assert!(!job.is_benchmark());
+        assert!(job.accepts(&[0; 32]));
+        assert!(!job.accepts(&[0xff; 32]));
+
+        client.submitter.submit(&job, 0x00abcdef, [0; 32]);
+        let share = read(&mut peer);
+        assert_eq!(share["method"], "mining.submit");
+        assert_eq!(
+            share["params"],
+            json!(["test-wallet", "job", "000000", "01020304", "00abcdef"])
+        );
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":share["id"],"result":true})
+        )
+        .unwrap();
+        await_condition(|| client.state.accepted.load(Ordering::Relaxed) == 1);
+        client.submitter.submit(&job, 1, [0; 32]);
+        let share = read(&mut peer);
+        writeln!(
+            peer.get_mut(),
+            "{}",
+            json!({"id":share["id"],"result":false})
+        )
+        .unwrap();
+        await_condition(|| client.state.rejected.load(Ordering::Relaxed) == 1);
+
+        // A clean job invalidates the old extranonce and nonce context.
+        writeln!(peer.get_mut(), "{}", json!({"id":null,"method":"mining.notify","params":[
+            "job2", "11111111".repeat(8), "00", "ff", [], "20000000", "1e00ffff", "01020304", true,
+            format!("02{}", "00".repeat(31))
+        ]})).unwrap();
+        await_condition(|| {
+            client
+                .state
+                .job
+                .load()
+                .as_ref()
+                .is_some_and(|new| new.id != job.id)
+        });
+        assert_eq!(client.state.job.load().as_ref().unwrap().seed[0], 2);
+        client.submitter.submit(&job, 2, [0; 32]);
+        await_condition(|| client.state.dropped.load(Ordering::Relaxed) == 1);
+        client.stop();
     }
 
     #[test]

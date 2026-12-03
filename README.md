@@ -6,7 +6,7 @@
 
 AI-optimized RandomX miner.
 
-Supports Monero `rx/0` and Zecnero `rx/zecnero2` pools with selectable pure Rust and bundled C++ hashing
+Supports [RandomX pool algorithms](#pool-algorithms) with selectable pure Rust and bundled C++ hashing
 backends, and Rust configuration, workers, Stratum and HTTP API.
 
 Rust JITs support x86-64, ARM64 and Linux RV64, with a selectable interpreter.
@@ -86,7 +86,29 @@ read-only when enabled (`--http-port`); control requires a token and
 Full reference: [configuration](docs/CONFIGURATION.md),
 [tuning](docs/OPTIMIZATION.md).
 
+## Pool algorithms
+
+Select a pool variant with `--algo` or the pool's `algo` setting. Both hashing
+backends support the same variants.
+
+| Algorithm | Coin | Stratum protocol |
+| --- | --- | --- |
+| `rx/0` | Monero | XMRig |
+| `rx/zecnero2` | Zecnero | XMRig |
+| `rx/2` | Zycord and standard RandomX v2 | XMRig |
+| `rx/opca` | Opacra | XMRig |
+| `rx/grox` | Grox | XMRig |
+| `rx/pbc` | Privacy Bank Chain | XMRig |
+| `rx/pp` | PoolPayCoin | XMRig |
+| `rx/kad` | Kadikama | XMRig |
+| `rx/2b` | ConnectCoin | Bitcoin Stratum with a RandomX seed in the job |
+| `rx/scash` | Satoshi Cash | Bitcoin Stratum |
+| `rx/north` | TrueNorth | Bitcoin Stratum with a RandomX seed in the job or a separate seed notification |
+
 ## Donation
+
+During the developer fee window RxMiner switches to Monero (`rx/0`) on a
+built-in pool. The payout address is fixed across all configured algorithms.
 
 XMR:
 

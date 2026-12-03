@@ -4,7 +4,9 @@ use std::ops::Range;
 
 pub const NONCE_OFFSET: usize = 39;
 pub const MAX_BLOB: usize = 1024;
-pub(crate) const ZECNERO_BLOB_SIZE: usize = 140;
+const ZECNERO_BLOB_SIZE: usize = 140;
+const BITCOIN_HEADER_SIZE: usize = 80;
+const COMMITMENT_HEADER_SIZE: usize = 112;
 const ZECNERO_NONCE_OFFSET: usize = 108;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -12,6 +14,15 @@ pub enum Algorithm {
     #[default]
     Monero,
     Zecnero2,
+    RandomX2,
+    Opacra,
+    Grox,
+    Pbc,
+    PoolPay,
+    Scash,
+    Connect,
+    Kadikama,
+    TrueNorth,
 }
 
 impl Algorithm {
@@ -19,6 +30,15 @@ impl Algorithm {
         match value {
             "rx/0" | "rx" => Ok(Self::Monero),
             "rx/zecnero2" => Ok(Self::Zecnero2),
+            "rx/2" => Ok(Self::RandomX2),
+            "rx/opca" => Ok(Self::Opacra),
+            "rx/grox" => Ok(Self::Grox),
+            "rx/pbc" => Ok(Self::Pbc),
+            "rx/pp" => Ok(Self::PoolPay),
+            "rx/scash" => Ok(Self::Scash),
+            "rx/2b" => Ok(Self::Connect),
+            "rx/kad" => Ok(Self::Kadikama),
+            "rx/north" => Ok(Self::TrueNorth),
             _ => bail!("unsupported algorithm {value}"),
         }
     }
@@ -27,33 +47,72 @@ impl Algorithm {
         match self {
             Self::Monero => "rx/0",
             Self::Zecnero2 => "rx/zecnero2",
+            Self::RandomX2 => "rx/2",
+            Self::Opacra => "rx/opca",
+            Self::Grox => "rx/grox",
+            Self::Pbc => "rx/pbc",
+            Self::PoolPay => "rx/pp",
+            Self::Scash => "rx/scash",
+            Self::Connect => "rx/2b",
+            Self::Kadikama => "rx/kad",
+            Self::TrueNorth => "rx/north",
         }
+    }
+
+    pub(crate) fn bitcoin_stratum(self) -> bool {
+        matches!(self, Self::Connect | Self::Scash | Self::TrueNorth)
     }
 
     pub fn salt(self) -> &'static [u8] {
         match self {
-            Self::Monero => b"RandomX\x03",
+            Self::Monero | Self::RandomX2 | Self::Connect | Self::Kadikama => b"RandomX\x03",
             Self::Zecnero2 => b"ZecneroRX\x01",
+            Self::Opacra => b"RandomOPCA\x01",
+            Self::Grox => b"GroxRandomX\x01",
+            Self::Pbc => b"RandomPBC\x01",
+            Self::PoolPay => b"RandomX-PoolPay\x01",
+            Self::Scash => b"RandomX-Scash\x01",
+            Self::TrueNorth => b"TrueNorth/RandomNorth/v1",
         }
     }
 
     pub fn is_v2(self) -> bool {
-        self == Self::Zecnero2
+        !matches!(
+            self,
+            Self::Monero | Self::Opacra | Self::PoolPay | Self::Scash
+        )
+    }
+
+    pub(crate) fn uses_commitment(self) -> bool {
+        matches!(
+            self,
+            Self::Zecnero2 | Self::RandomX2 | Self::PoolPay | Self::Scash
+        )
+    }
+
+    fn header_size(self) -> Option<usize> {
+        match self {
+            Self::Monero | Self::RandomX2 | Self::Opacra | Self::Grox | Self::Pbc => None,
+            Self::Zecnero2 => Some(ZECNERO_BLOB_SIZE),
+            Self::PoolPay | Self::Scash => Some(COMMITMENT_HEADER_SIZE),
+            Self::Connect | Self::Kadikama | Self::TrueNorth => Some(BITCOIN_HEADER_SIZE),
+        }
     }
 
     pub fn nonce_range(self) -> Range<usize> {
         let offset = match self {
-            Self::Monero => NONCE_OFFSET,
+            Self::Monero | Self::RandomX2 | Self::Opacra | Self::Grox | Self::Pbc => NONCE_OFFSET,
             Self::Zecnero2 => ZECNERO_NONCE_OFFSET,
+            Self::PoolPay | Self::Scash | Self::Connect | Self::Kadikama | Self::TrueNorth => 76,
         };
         offset..offset + 4
     }
 
     pub(crate) fn valid_blob_len(self, len: usize) -> bool {
-        match self {
-            Self::Monero => (NONCE_OFFSET + 4..=MAX_BLOB).contains(&len),
-            Self::Zecnero2 => len == ZECNERO_BLOB_SIZE,
-        }
+        self.header_size().map_or_else(
+            || (NONCE_OFFSET + 4..=MAX_BLOB).contains(&len),
+            |size| len == size,
+        )
     }
 }
 
@@ -64,6 +123,7 @@ pub struct Job {
     pub blob: Vec<u8>,
     pub seed: [u8; 32],
     pub target: u64,
+    pub(crate) full_target: Option<[u8; 32]>,
     pub height: u64,
     pub dev: bool,
     pub session: u64,
@@ -121,12 +181,15 @@ impl Job {
             );
         }
         ensure!(!wire.job_id.is_empty(), "empty job id");
-        let blob = hex::decode(wire.blob).context("invalid job blob")?;
+        let mut blob = hex::decode(wire.blob).context("invalid job blob")?;
         ensure!(
             algorithm.valid_blob_len(blob.len()),
             "invalid {} blob length",
             algorithm.name()
         );
+        if matches!(algorithm, Algorithm::PoolPay | Algorithm::Scash) {
+            blob[BITCOIN_HEADER_SIZE..].fill(0);
+        }
         let seed = decode_seed(&wire.seed_hash)?;
         let target = parse_target(&wire.target)?;
         Ok(Self {
@@ -135,11 +198,29 @@ impl Job {
             blob,
             seed,
             target,
+            full_target: None,
             height: wire.height,
             dev,
             session,
             nicehash: false,
         })
+    }
+
+    pub(crate) fn is_benchmark(&self) -> bool {
+        self.target == 0 && self.full_target.is_none()
+    }
+
+    pub(crate) fn accepts(&self, hash: &[u8; 32]) -> bool {
+        let high = u64::from_le_bytes(hash[24..].try_into().unwrap());
+        high < self.target
+            || (high == self.target
+                && self.full_target.is_some_and(|target| {
+                    hash[..24]
+                        .iter()
+                        .rev()
+                        .cmp(target[..24].iter().rev())
+                        .is_le()
+                }))
     }
 
     pub fn nonce_base(&self) -> u32 {
@@ -168,14 +249,15 @@ impl Job {
     }
 
     pub fn benchmark_with_algorithm(seed: [u8; 32], algorithm: Algorithm) -> Self {
-        let mut blob = match algorithm {
-            Algorithm::Monero => vec![0x42; 76],
-            Algorithm::Zecnero2 => vec![0x42; ZECNERO_BLOB_SIZE],
+        let mut blob = vec![0x42; algorithm.header_size().unwrap_or(76)];
+        blob[0] = if algorithm.header_size().is_some() {
+            0x04
+        } else {
+            0x0c
         };
-        blob[0] = match algorithm {
-            Algorithm::Monero => 0x0c,
-            Algorithm::Zecnero2 => 0x04,
-        };
+        if matches!(algorithm, Algorithm::PoolPay | Algorithm::Scash) {
+            blob[BITCOIN_HEADER_SIZE..].fill(0);
+        }
         blob[algorithm.nonce_range()].fill(0);
         Self {
             algorithm,
@@ -183,6 +265,7 @@ impl Job {
             blob,
             seed,
             target: 0,
+            full_target: None,
             height: 0,
             dev: false,
             session: 0,
@@ -268,5 +351,144 @@ mod tests {
         assert!(Job::parse(value.clone(), false, 1).is_err());
         value["blob"] = "42".repeat(141).into();
         assert!(Job::parse(value, false, 1).is_err());
+    }
+
+    #[test]
+    #[ignore = "chain reference vectors; initializes several RandomX caches"]
+    fn randomx_variant_reference_vectors() {
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        #[cfg(all(feature = "randomx-cpp", not(feature = "randomx-rust")))]
+        use randomx_cpp as backend;
+        #[cfg(feature = "randomx-rust")]
+        use randomx_rust as backend;
+
+        let vector =
+            |algorithm: Algorithm, seed: &[u8], blob: &[u8], raw: &str, proof: Option<&str>| {
+                let tuning = backend::Tuning {
+                    mode: backend::MemoryMode::Light,
+                    ..Default::default()
+                };
+                let dataset = backend::Dataset::build_with_salt(
+                    seed,
+                    algorithm.salt(),
+                    1,
+                    &AtomicBool::new(false),
+                    false,
+                    tuning,
+                    |_| Ok(()),
+                )
+                .unwrap();
+                let hash = backend::Vm::new(Arc::new(dataset))
+                    .unwrap()
+                    .hash(blob, algorithm.is_v2())
+                    .unwrap();
+                assert_eq!(hex::encode(hash), raw, "{}", algorithm.name());
+                assert_eq!(algorithm.uses_commitment(), proof.is_some());
+                if let Some(proof) = proof {
+                    assert_eq!(
+                        hex::encode(backend::commitment(blob, &hash)),
+                        proof,
+                        "{}",
+                        algorithm.name()
+                    );
+                }
+            };
+        let reverse_hex = |value: &str| {
+            let mut bytes = hex::decode(value).unwrap();
+            bytes.reverse();
+            bytes
+        };
+
+        // Opacra and RandomX upstream known-answer tests.
+        vector(
+            Algorithm::Opacra,
+            b"test key 000",
+            b"This is a test",
+            "460b9dbac09aa34bd64b275599f95195d2cd2eaf3dd6eb0b1e2631d9d3e7cafc",
+            None,
+        );
+        vector(
+            Algorithm::RandomX2,
+            b"test key 000",
+            b"This is a test",
+            "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f",
+            Some("133be717399046b03ae82ce8ddd9d1ee4d3ea7fca03a50dec09b6848cbb98e18"),
+        );
+
+        // Zero-key and zero-blob hashes from each chain's bundled RandomX library.
+        vector(
+            Algorithm::Grox,
+            &[0; 32],
+            &[0; 76],
+            "0fad68c09f9189f7458f49dfa35a986ad5084774d0e9031ff860c605db9147d1",
+            None,
+        );
+        vector(
+            Algorithm::Pbc,
+            &[0; 32],
+            &[0; 76],
+            "810da262278c41bdc9e213a5f6b3589066c98cfe9dca67926b1bcb0e67d71ee8",
+            None,
+        );
+
+        // IronMiner's randomx_smoke_test.cpp.
+        vector(
+            Algorithm::TrueNorth,
+            &[0; 32],
+            &[0; 80],
+            "0e021857f70c234c061f0b6409c653a41ad2a6780ad5b13f952621dd62a257f0",
+            None,
+        );
+
+        // ConnectCoin's mainnet-genesis.md. Kadikama uses the same VM and raw proof.
+        let conn_header = hex::decode(concat!(
+            "010000000000000000000000000000000000000000000000000000000000000000000000",
+            "8c2cdc3e56edbd33cf4f75eed6f3f867b9d708c8782a971041d06e1a4a60f12f",
+            "a38dbe6a0033331e44490300"
+        ))
+        .unwrap();
+        let conn_seed =
+            reverse_hex("d91b262aecaac2c4868b2cbe1563538f107c33fbee8c5d373bdaa8e551567fe5");
+        let conn_hash = hex::encode(reverse_hex(
+            "000016a94be04d8a4d9657f6d79466bfeb26798b02adaf4e50da26c123407def",
+        ));
+        for algorithm in [Algorithm::Connect, Algorithm::Kadikama] {
+            vector(algorithm, &conn_seed, &conn_header, &conn_hash, None);
+        }
+
+        // PoolPayCoin genesis and SCASH mainnet height 1, with the header's hash field zeroed.
+        let ppc_header = hex::decode(concat!(
+            "010000000000000000000000000000000000000000000000000000000000000000000000",
+            "65a2f98ce10694102cfae766f06d1588f01622e0584865926eb321a608e7c725c",
+            "0cce96affff0f1e79f717000000000000000000000000000000000000000000000000000000000000000000"
+        )).unwrap();
+        let ppc_hash =
+            reverse_hex("6f1a5b8dc0fa4eeb91b5d5f421c2665ca82cd3bed0f5468c28c1a61b2c0aa0a5");
+        vector(
+            Algorithm::PoolPay,
+            &hex::decode("55a8ed0b62bcdf4b25b23be9d51859c144a556e811a04ecf019e32969ccf98a7")
+                .unwrap(),
+            &ppc_header,
+            &hex::encode(ppc_hash),
+            Some("c3f0485d05453bf2fa6f589e90f40736fbc27f1c74907bd1684045b3e3000000"),
+        );
+        let scash_header = hex::decode(concat!(
+            "000000202de89e02d4a9bc3c8c15e741f0195d009bf045096adadb22602168a59",
+            "715bfe32c3e87ff89e2960b9aea85ea987eade5a81c2877ac0a4b76bff82258b4",
+            "08c3daf601d865ffff0f1eaa1e01c00000000000000000000000000000000000000000000000000000000000000000"
+        )).unwrap();
+        vector(
+            Algorithm::Scash,
+            &hex::decode("3b2051a667788744977a19a7d89d7f1baa7946c88980f39f4d7adf56b6d862d6")
+                .unwrap(),
+            &scash_header,
+            &hex::encode(reverse_hex(
+                "00267400c29ce0434f137f40d56c72af9018d2649ff7065f96018dfdc39dd3c2",
+            )),
+            Some(&hex::encode(reverse_hex(
+                "0000008cff41b23a995fb5f962244906bdaf4f2d641c829363a5ade1788987e2",
+            ))),
+        );
     }
 }

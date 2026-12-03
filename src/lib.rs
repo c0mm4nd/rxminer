@@ -5,6 +5,7 @@ compile_error!(
 #[cfg(not(any(feature = "randomx-rust", feature = "randomx-cpp")))]
 compile_error!("select a RandomX backend: randomx-rust or randomx-cpp");
 
+mod bitcoin_stratum;
 pub mod config;
 pub mod control;
 mod counters;

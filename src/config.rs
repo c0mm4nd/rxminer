@@ -205,10 +205,6 @@ struct CpuConfig {
     #[serde(flatten)]
     profiles: BTreeMap<String, Value>,
     rx: Option<Value>,
-    #[serde(rename = "rx/0")]
-    rx_0: Option<Value>,
-    #[serde(rename = "rx/zecnero2")]
-    rx_zecnero2: Option<Value>,
     #[serde(rename = "*")]
     fallback: Option<Value>,
     // RxMiner extensions, not alternate spellings of XMRig fields.
@@ -229,8 +225,6 @@ impl Default for CpuConfig {
             argon2_impl: None,
             profiles: BTreeMap::new(),
             rx: None,
-            rx_0: None,
-            rx_zecnero2: None,
             fallback: None,
             smt: false,
             thp: true,
@@ -428,6 +422,15 @@ fn coin_algorithm(value: &str) -> Result<Algorithm> {
     match value.to_ascii_lowercase().as_str() {
         "monero" | "xmr" => Ok(Algorithm::Monero),
         "zecnero" | "zmr" => Ok(Algorithm::Zecnero2),
+        "zycord" | "zcd" => Ok(Algorithm::RandomX2),
+        "opacra" | "opca" => Ok(Algorithm::Opacra),
+        "grox" => Ok(Algorithm::Grox),
+        "pbcchain" | "pbc" => Ok(Algorithm::Pbc),
+        "poolpaycoin" | "ppc" => Ok(Algorithm::PoolPay),
+        "scash" => Ok(Algorithm::Scash),
+        "connectcoin" => Ok(Algorithm::Connect),
+        "kadikama" | "kad" => Ok(Algorithm::Kadikama),
+        "truenorth" | "north" => Ok(Algorithm::TrueNorth),
         _ => bail!("unsupported coin {value}"),
     }
 }
@@ -716,12 +719,13 @@ impl Options {
         } else {
             pool_algorithm
         };
-        let selected_profile = match algorithm {
-            Algorithm::Monero => file.cpu.rx_0.as_ref(),
-            Algorithm::Zecnero2 => file.cpu.rx_zecnero2.as_ref(),
-        }
-        .or(file.cpu.rx.as_ref())
-        .or(file.cpu.fallback.as_ref());
+        let selected_profile = file
+            .cpu
+            .profiles
+            .get(algorithm.name())
+            .filter(|value| !value.is_null())
+            .or(file.cpu.rx.as_ref())
+            .or(file.cpu.fallback.as_ref());
         let mut selected_profile = selected_profile
             .map(|value| {
                 let mut value = value;

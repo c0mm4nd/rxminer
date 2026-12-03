@@ -489,7 +489,8 @@ fn run_inner(options: Options, control: Control) -> Result<()> {
             };
             status.dev_phase.store(next.dev, Ordering::Relaxed);
             if resumed || !Arc::ptr_eq(&next, &active) {
-                let rebuilding = next.seed != active.seed || next.algorithm != active.algorithm;
+                let rebuilding =
+                    next.seed != active.seed || next.algorithm.salt() != active.algorithm.salt();
                 let started = Instant::now();
                 engine.install(next.clone())?;
                 if rebuilding {
@@ -529,9 +530,9 @@ fn selected_job(user: &ClientState, dev: &ClientState, dev_window: bool) -> Opti
     let user = user.job.load_full()?;
     if dev_window && dev.connected.load(Ordering::Acquire) {
         if let Some(dev) = dev.job.load_full() {
-            // Reuse the current dataset. Never rebuild it for an independent
-            // developer pool that has not reached the user's epoch yet.
-            if dev.seed == user.seed && dev.algorithm == user.algorithm {
+            // The XMR pools share an epoch when the user is also mining Monero.
+            // Other algorithms switch to the Monero pool's own seed.
+            if user.algorithm != Algorithm::Monero || dev.seed == user.seed {
                 return Some(dev);
             }
         }
@@ -548,9 +549,10 @@ struct FeeSchedule {
 }
 impl FeeSchedule {
     fn percent(algorithm: Algorithm) -> &'static str {
-        match algorithm {
-            Algorithm::Zecnero2 => "0.9%",
-            Algorithm::Monero => "<1%",
+        if algorithm == Algorithm::Monero {
+            "<1%"
+        } else {
+            "0.9%"
         }
     }
 
@@ -560,7 +562,7 @@ impl FeeSchedule {
         } else {
             600.0
         };
-        let fraction = if cfg!(feature = "test-dev-fee") || algorithm == Algorithm::Zecnero2 {
+        let fraction = if cfg!(feature = "test-dev-fee") || algorithm != Algorithm::Monero {
             0.009
         } else {
             use anyhow::Context as _;
@@ -634,6 +636,29 @@ mod tests {
         user.connected.store(true, Ordering::Release);
         user.job.store(None);
         assert!(selected_job(&user, &dev, true).is_none());
+    }
+
+    #[test]
+    fn non_monero_work_switches_to_monero_for_fee() {
+        let user = ClientState::default();
+        let dev = ClientState::default();
+        user.connected.store(true, Ordering::Release);
+        dev.connected.store(true, Ordering::Release);
+        let user_job = Arc::new(Job::benchmark_with_algorithm([1; 32], Algorithm::Zecnero2));
+        user.job.store(Some(user_job.clone()));
+        let mut fee_job = Job::benchmark([2; 32]);
+        fee_job.dev = true;
+        let fee_job = Arc::new(fee_job);
+        dev.job.store(Some(fee_job.clone()));
+
+        assert!(Arc::ptr_eq(
+            &selected_job(&user, &dev, true).unwrap(),
+            &fee_job
+        ));
+        assert!(Arc::ptr_eq(
+            &selected_job(&user, &dev, false).unwrap(),
+            &user_job
+        ));
     }
 
     #[test]

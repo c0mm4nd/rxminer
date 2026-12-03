@@ -113,7 +113,6 @@ fn check_zecnero2_proof(mode: &str) -> Result<()> {
         stream.read_line(&mut line)?;
         let login: Value = serde_json::from_str(&line)?;
         assert_eq!(login["method"], "login");
-        assert_eq!(login["params"]["algo"], json!(["rx/zecnero2"]));
         Ok((stream, login))
     };
     let mut user = connect()?;
@@ -125,16 +124,17 @@ fn check_zecnero2_proof(mode: &str) -> Result<()> {
     let (mut dev_stream, dev_login) = dev;
     assert_eq!(login["params"]["login"], "nutest1user-wallet");
     let fee_address = dev_login["params"]["login"].as_str().unwrap();
-    assert!(fee_address.starts_with("nutest1"));
+    assert!(fee_address.starts_with('4'));
+    assert_eq!(login["params"]["algo"], json!(["rx/zecnero2"]));
+    assert_eq!(dev_login["params"]["algo"], json!(["rx/0"]));
     assert_ne!(fee_address, login["params"]["login"]);
-    assert_eq!(dev_login["params"]["rigid"], "rxminer-dev");
     writeln!(
         dev_stream.get_mut(),
         "{}",
         json!({"id":dev_login["id"], "result":{
-            "id":"zecnero-fee-session", "extensions":["algo"], "job":{
-                "job_id":"zecnero-fee-job", "blob":hex::encode(&blob), "seed_hash":seed,
-                "algo":"rx/zecnero2", "target":"ffffffffffffffff", "height":52063
+            "id":"monero-fee-session", "extensions":["algo"], "job":{
+                "job_id":"monero-fee-job", "blob":"42".repeat(76), "seed_hash":"13".repeat(32),
+                "algo":"rx/0", "target":"ffffffffffffffff", "height":3500000
             }
         }})
     )?;
@@ -157,9 +157,10 @@ fn check_zecnero2_proof(mode: &str) -> Result<()> {
     dev_stream.read_line(&mut line)?;
     let share: Value = serde_json::from_str(&line)?;
     assert_eq!(share["method"], "submit");
-    assert_eq!(share["params"]["id"], "zecnero-fee-session");
-    assert_eq!(share["params"]["job_id"], "zecnero-fee-job");
-    assert_eq!(share["params"]["algo"], "rx/zecnero2");
+    assert_eq!(share["params"]["id"], "monero-fee-session");
+    assert_eq!(share["params"]["job_id"], "monero-fee-job");
+    assert_eq!(share["params"]["algo"], "rx/0");
+    assert!(share["params"]["commitment"].is_null());
     writeln!(
         dev_stream.get_mut(),
         "{}",

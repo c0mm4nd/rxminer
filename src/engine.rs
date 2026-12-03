@@ -1,7 +1,7 @@
 use crate::{
     control::Control,
     counters::{Counters, Writer},
-    job::{Algorithm, Job, MAX_BLOB},
+    job::{Job, MAX_BLOB},
     randomx::{commitment, Dataset, Tuning, Vm},
     topology::{self, Core},
 };
@@ -18,6 +18,7 @@ use std::{
 };
 
 pub type ShareFn = Arc<dyn Fn(&Job, u32, [u8; 32]) + Send + Sync>;
+type NonceProgress = [Option<(Arc<Job>, u64)>; 2];
 
 #[derive(Default)]
 pub struct EngineStats {
@@ -51,9 +52,10 @@ pub struct Engine {
     yield_cpu: bool,
     init_threads: Option<usize>,
     nonce_limit: u64,
-    dataset_key: Option<([u8; 32], Algorithm)>,
+    dataset_key: Option<([u8; 32], &'static [u8])>,
     nodes: Vec<Node>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<JoinHandle<NonceProgress>>,
+    nonce_progress: Vec<NonceProgress>,
     running: Arc<AtomicBool>,
     jobs: Arc<ArcSwapOption<Job>>,
     control: Control,
@@ -70,6 +72,7 @@ impl Engine {
         submit: ShareFn,
     ) -> Self {
         Self {
+            nonce_progress: vec![NonceProgress::default(); cores.len()],
             cores,
             init_cores,
             numa,
@@ -124,9 +127,9 @@ impl Engine {
             job.algorithm.valid_blob_len(job.blob.len()),
             "invalid job blob length"
         );
-        let dataset_key = (job.seed, job.algorithm);
+        let dataset_key = (job.seed, job.algorithm.salt());
         if self.dataset_key != Some(dataset_key) {
-            self.stop();
+            self.reset_datasets();
             let started = Instant::now();
             self.nodes = match self.build_datasets(&job) {
                 Ok(nodes) => nodes,
@@ -300,6 +303,7 @@ impl Engine {
                     node: node.node,
                     dataset: node.dataset.clone(),
                     index,
+                    nonce_progress: std::mem::take(&mut self.nonce_progress[index]),
                     count: self.cores.len(),
                     running: self.running.clone(),
                     jobs: self.jobs.clone(),
@@ -314,8 +318,12 @@ impl Engine {
                         .spawn(move || {
                             let control = worker.control.clone();
                             let _panic = control.watch_thread("RandomX worker");
-                            if let Err(error) = worker.run(ready) {
-                                control.fail(format!("RandomX worker failed: {error:#}"));
+                            match worker.run(ready) {
+                                Ok(progress) => progress,
+                                Err(error) => {
+                                    control.fail(format!("RandomX worker failed: {error:#}"));
+                                    NonceProgress::default()
+                                }
                             }
                         })
                         .context("spawn mining worker")?,
@@ -344,9 +352,10 @@ impl Engine {
 
     fn stop_workers(&mut self) {
         self.running.store(false, Ordering::Release);
-        for worker in self.workers.drain(..) {
-            if worker.join().is_err() {
-                self.control.fail("RandomX worker panicked");
+        for (worker, progress) in self.workers.drain(..).zip(&mut self.nonce_progress) {
+            match worker.join() {
+                Ok(saved) => *progress = saved,
+                Err(_) => self.control.fail("RandomX worker panicked"),
             }
         }
         self.jobs.store(None);
@@ -355,6 +364,11 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        self.reset_datasets();
+        self.nonce_progress.fill(NonceProgress::default());
+    }
+
+    fn reset_datasets(&mut self) {
         self.stop_workers();
         self.nodes.clear();
         self.dataset_key = None;
@@ -377,6 +391,7 @@ struct Worker {
     node: Option<usize>,
     dataset: Arc<Dataset>,
     index: usize,
+    nonce_progress: NonceProgress,
     count: usize,
     running: Arc<AtomicBool>,
     jobs: Arc<ArcSwapOption<Job>>,
@@ -387,23 +402,22 @@ struct Worker {
 
 impl Worker {
     fn report(&self, job: &Job, nonce: u32, blob: &[u8], hash: [u8; 32]) {
-        let result = if job.algorithm.is_v2() {
+        let result = if job.algorithm.uses_commitment() {
             commitment(blob, &hash)
         } else {
             hash
         };
-        if job.target == 0 {
+        if job.is_benchmark() {
             self.checksum.fetch_xor(
                 u64::from_le_bytes(result[..8].try_into().unwrap()),
                 Ordering::Relaxed,
             );
-        }
-        if job.target != 0 && u64::from_le_bytes(result[24..].try_into().unwrap()) < job.target {
+        } else if job.accepts(&result) {
             (self.submit)(job, nonce, hash);
         }
     }
 
-    fn run(mut self, ready: mpsc::Sender<bool>) -> Result<()> {
+    fn run(mut self, ready: mpsc::Sender<bool>) -> Result<NonceProgress> {
         if let Some(cpu) = self.cpu {
             topology::pin(cpu).context("pin worker")?;
         }
@@ -423,9 +437,6 @@ impl Worker {
         let mut nonce_limit = self.nonce_limit;
         let mut current = 0;
         let mut pending_job: Option<Arc<Job>> = None;
-        // Preserve each stream's nonce position across fee windows. Returning
-        // to an unchanged user job must not submit the same nonces again.
-        let mut progress: [Option<(Arc<Job>, u64)>; 2] = [None, None];
         let mut pending_nonce = 0;
         let mut cursor = self.index as u64;
         let mut pending = false;
@@ -451,12 +462,13 @@ impl Worker {
                     cursor += self.count as u64;
                 }
                 if let Some(previous) = &pending_job {
-                    progress[usize::from(previous.dev)] = Some((previous.clone(), cursor));
+                    self.nonce_progress[usize::from(previous.dev)] =
+                        Some((previous.clone(), cursor));
                 }
                 pending_job = job.as_ref().cloned();
                 cursor = self.index as u64;
                 if let Some(job) = &pending_job {
-                    if let Some((previous, next)) = &progress[usize::from(job.dev)] {
+                    if let Some((previous, next)) = &self.nonce_progress[usize::from(job.dev)] {
                         if Arc::ptr_eq(previous, job) || previous.same_work(job) {
                             cursor = *next;
                         }
@@ -511,8 +523,13 @@ impl Worker {
             let hash = vm.last_version(job.algorithm.is_v2())?;
             self.counter.record();
             self.report(job, pending_nonce, &buffers[current][..blob_size], hash);
+            cursor += self.count as u64;
         }
-        Ok(())
+        if let Some(job) = pending_job {
+            let stream = usize::from(job.dev);
+            self.nonce_progress[stream] = Some((job, cursor));
+        }
+        Ok(self.nonce_progress)
     }
 }
 
@@ -672,6 +689,61 @@ mod tests {
                 assert_eq!(*actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn fee_dataset_switch_preserves_both_nonce_cursors() {
+        let (mut cores, init) = test_cores();
+        cores.truncate(1);
+        let control = Control::new(Arc::new(AtomicBool::new(false)));
+        let (sender, shares) = mpsc::channel();
+        let mut engine = Engine::new(
+            cores,
+            init,
+            false,
+            control.clone(),
+            Arc::new(move |job, nonce, _| {
+                sender.send((job.dev, nonce)).unwrap();
+            }),
+        )
+        .with_tuning(
+            Tuning {
+                mode: crate::randomx::MemoryMode::Light,
+                ..Tuning::default()
+            },
+            None,
+            true,
+        );
+
+        let mut user = Job::benchmark_with_algorithm([1; 32], crate::job::Algorithm::Zecnero2);
+        user.target = u64::MAX;
+        let user = Arc::new(user);
+        let mut dev = Job::benchmark([2; 32]);
+        dev.target = u64::MAX;
+        dev.dev = true;
+        let dev = Arc::new(dev);
+        let mut nonces = HashSet::new();
+        for job in [user.clone(), dev.clone(), user, dev] {
+            engine.install(job.clone()).unwrap();
+            loop {
+                let (fee, nonce) = shares.recv_timeout(test_timeout(10)).unwrap();
+                assert!(
+                    nonces.insert((fee, nonce)),
+                    "duplicate nonce after dataset rebuild"
+                );
+                if fee == job.dev {
+                    break;
+                }
+            }
+        }
+        engine.stop();
+        for share in shares.try_iter() {
+            assert!(
+                nonces.insert(share),
+                "duplicate nonce after dataset rebuild"
+            );
+        }
+        assert!(control.error().is_none());
     }
 
     #[test]
