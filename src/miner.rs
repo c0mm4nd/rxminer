@@ -104,13 +104,15 @@ impl Status {
     }
     fn print(&self, final_line: bool) {
         crate::status!(
-            "[speed] 10s/60s/15m {:.1} {:.1} {:.1} H/s | shares {}/{}/{}{}",
+            "[speed] 10s/60s/15m {:.1} {:.1} {:.1} H/s | shares {}/{}/{} | unconfirmed {} dropped {}{}",
             self.rate(10),
             self.rate(60),
             self.rate(900),
             self.user.submitted.load(Ordering::Relaxed),
             self.user.accepted.load(Ordering::Relaxed),
             self.user.rejected.load(Ordering::Relaxed),
+            self.user.unconfirmed.load(Ordering::Relaxed),
+            self.user.dropped.load(Ordering::Relaxed),
             if final_line { " [final]" } else { "" }
         );
     }

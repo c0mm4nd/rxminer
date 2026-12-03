@@ -4,7 +4,7 @@ use arc_swap::ArcSwapOption;
 use rustls::{pki_types::ServerName, ClientConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::BTreeMap,
     io::{self, Read, Write},
     net::{Shutdown, TcpStream},
     sync::{
@@ -18,6 +18,9 @@ use std::{
 
 const QUEUE_LIMIT: usize = 8192;
 const LINE_LIMIT: usize = 4 * 1024 * 1024;
+const SHARE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEPALIVE_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct ClientState {
@@ -29,20 +32,31 @@ pub struct ClientState {
     pub submitted: AtomicU64,
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
+    pub unconfirmed: AtomicU64,
+    pub dropped: AtomicU64,
     pub job: ArcSwapOption<Job>,
 }
 impl ClientState {
     pub fn shares(&self) -> Value {
         json!({"submitted":self.submitted.load(Ordering::Relaxed),
-            "accepted":self.accepted.load(Ordering::Relaxed), "rejected":self.rejected.load(Ordering::Relaxed)})
+            "accepted":self.accepted.load(Ordering::Relaxed), "rejected":self.rejected.load(Ordering::Relaxed),
+            "unconfirmed":self.unconfirmed.load(Ordering::Relaxed), "dropped":self.dropped.load(Ordering::Relaxed)})
     }
 }
 
 struct Share {
     job_id: String,
     session: u64,
+    height: u64,
     nonce: u32,
     hash: [u8; 32],
+    queued_at: Instant,
+}
+
+impl Share {
+    fn is_current(&self, session: u64, height: u64) -> bool {
+        self.session == session && (self.height == 0 || height == 0 || self.height == height)
+    }
 }
 
 #[derive(Clone)]
@@ -52,16 +66,22 @@ pub struct Submitter {
 }
 impl Submitter {
     pub fn submit(&self, job: &Job, nonce: u32, hash: [u8; 32]) {
+        if !self.state.connected.load(Ordering::Acquire) {
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let share = Share {
             job_id: job.id.clone(),
             session: job.session,
+            height: job.height,
             nonce,
             hash,
+            queued_at: Instant::now(),
         };
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
             self.sender.try_send(share)
         {
-            self.state.rejected.fetch_add(1, Ordering::Relaxed);
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -149,6 +169,10 @@ impl Client {
                     thread_stop.clear();
                     thread_state.connected.store(false, Ordering::Release);
                     thread_state.job.store(None);
+                    let queued = receiver.try_iter().take(QUEUE_LIMIT).count();
+                    thread_state
+                        .dropped
+                        .fetch_add(queued as u64, Ordering::Relaxed);
                     if let Err(error) = result {
                         if !control.stopped() && !thread_stop.stopped() {
                             if dev {
@@ -288,6 +312,78 @@ impl Transport {
     }
 }
 
+struct PendingShare {
+    sent_at: Instant,
+    queued_for: Duration,
+}
+
+struct SessionActivity {
+    last_message: Instant,
+    pending: BTreeMap<u64, PendingShare>,
+    keepalive_request: Option<(u64, Instant)>,
+    keepalive_rejected: bool,
+    last_rejection_log: Option<Instant>,
+}
+
+impl SessionActivity {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_message: now,
+            pending: BTreeMap::new(),
+            keepalive_request: None,
+            keepalive_rejected: false,
+            last_rejection_log: None,
+        }
+    }
+
+    fn check(&self, now: Instant, keepalive: u64) -> Result<()> {
+        // Request IDs increase in send order. A reply to a newer request or a
+        // job notification does not extend the oldest outstanding share's deadline.
+        if let Some((&id, share)) = self.pending.first_key_value() {
+            let elapsed = now.duration_since(share.sent_at);
+            ensure!(
+                elapsed < SHARE_REPLY_TIMEOUT,
+                "pool has not replied to share request {id} for {}s ({} pending)",
+                elapsed.as_secs(),
+                self.pending.len()
+            );
+        }
+        if let Some((id, sent_at)) = self.keepalive_request {
+            let elapsed = now.duration_since(sent_at);
+            ensure!(
+                elapsed < KEEPALIVE_REPLY_TIMEOUT,
+                "pool has not replied to keepalive request {id} for {}s",
+                elapsed.as_secs()
+            );
+        }
+        let idle_timeout = SESSION_IDLE_TIMEOUT
+            .max(Duration::from_secs(keepalive).saturating_add(SHARE_REPLY_TIMEOUT));
+        let idle = now.duration_since(self.last_message);
+        ensure!(
+            idle < idle_timeout,
+            "no Stratum messages from pool for {}s",
+            idle.as_secs()
+        );
+        Ok(())
+    }
+
+    fn log_rejection(&mut self, error: &Value, share: PendingShare) {
+        let now = Instant::now();
+        if self
+            .last_rejection_log
+            .is_none_or(|last| now.duration_since(last) >= SHARE_REPLY_TIMEOUT)
+        {
+            self.last_rejection_log = Some(now);
+            let reason: String = error.to_string().chars().take(240).collect();
+            crate::status!(
+                "[net] user share rejected: {reason} (local queue {} ms, reply {} ms)",
+                share.queued_for.as_millis(),
+                now.duration_since(share.sent_at).as_millis()
+            );
+        }
+    }
+}
+
 fn session_loop(
     options: &PoolOptions,
     dev: bool,
@@ -305,44 +401,24 @@ fn session_loop(
         "login":options.user, "pass":options.pass, "rigid":options.rig_id,
         "agent":options.user_agent, "algo":["rx/0"]}}))?;
     let mut login_id: Option<String> = None;
-    let mut pending = HashSet::new();
+    let mut last_keepalive = Instant::now();
+    let login_deadline = last_keepalive + Duration::from_secs(10);
+    let mut activity = SessionActivity::new(last_keepalive);
     let mut next_id = 2u64;
     let mut buffer = Vec::new();
-    let mut last_keepalive = Instant::now();
-    let login_deadline = Instant::now() + Duration::from_secs(10);
     let result = (|| -> Result<()> {
         while !stop.stopped() && !control.stopped() {
             ensure!(
                 login_id.is_some() || Instant::now() < login_deadline,
                 "pool login timed out"
             );
-            if let Some(login_id) = &login_id {
-                for _ in 0..64 {
-                    if pending.len() >= QUEUE_LIMIT {
-                        break;
-                    }
-                    let Ok(share) = receiver.try_recv() else {
-                        break;
-                    };
-                    if share.session != session {
-                        state.rejected.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let id = next_id;
-                    next_id += 1;
-                    transport.send(share_request(id, login_id, &share, state))?;
-                    pending.insert(id);
-                    state.submitted.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let keepalive = keepalive_interval(options, state);
-            if login_id.is_some()
-                && keepalive > 0
-                && last_keepalive.elapsed() >= Duration::from_secs(keepalive)
-            {
-                transport.send(json!({"id":next_id,"jsonrpc":"2.0","method":"keepalived","params":{"id":login_id}}))?;
-                next_id += 1;
-                last_keepalive = Instant::now();
+            let keepalive = if activity.keepalive_rejected {
+                0
+            } else {
+                keepalive_interval(options, state)
+            };
+            if login_id.is_some() {
+                activity.check(Instant::now(), keepalive)?;
             }
             let mut chunk = [0; 32768];
             let size = match transport.read(&mut chunk) {
@@ -356,7 +432,7 @@ fn session_loop(
                             | io::ErrorKind::Interrupted
                     ) =>
                 {
-                    continue
+                    0
                 }
                 Err(error) => return Err(error).context("read Stratum response"),
             };
@@ -375,18 +451,66 @@ fn session_loop(
                         session,
                         state,
                         &mut login_id,
-                        &mut pending,
+                        &mut activity,
                     )?;
+                    activity.last_message = Instant::now();
                 }
                 consumed = end + 1;
             }
             buffer.drain(..consumed);
+            let Some(login_id) = &login_id else {
+                continue;
+            };
+            if stop.stopped() || control.stopped() {
+                break;
+            }
+            // Read pending job updates before sending queued shares. Jobs at the
+            // same height can still be valid after a template update.
+            let height = state.job.load().as_ref().map_or(0, |job| job.height);
+            for _ in 0..64 {
+                if activity.pending.len() >= QUEUE_LIMIT {
+                    break;
+                }
+                let Ok(share) = receiver.try_recv() else {
+                    break;
+                };
+                if !share.is_current(session, height) {
+                    state.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let id = next_id;
+                next_id += 1;
+                let queued_for = share.queued_at.elapsed();
+                transport
+                    .send(share_request(id, login_id, &share, state))
+                    .inspect_err(|_| {
+                        state.dropped.fetch_add(1, Ordering::Relaxed);
+                    })?;
+                activity.pending.insert(
+                    id,
+                    PendingShare {
+                        sent_at: Instant::now(),
+                        queued_for,
+                    },
+                );
+                state.submitted.fetch_add(1, Ordering::Relaxed);
+            }
+            if keepalive > 0
+                && !activity.keepalive_rejected
+                && activity.keepalive_request.is_none()
+                && last_keepalive.elapsed() >= Duration::from_secs(keepalive)
+            {
+                transport.send(json!({"id":next_id,"jsonrpc":"2.0","method":"keepalived","params":{"id":login_id}}))?;
+                last_keepalive = Instant::now();
+                activity.keepalive_request = Some((next_id, last_keepalive));
+                next_id += 1;
+            }
         }
         Ok(())
     })();
     state
-        .rejected
-        .fetch_add(pending.len() as u64, Ordering::Relaxed);
+        .unconfirmed
+        .fetch_add(activity.pending.len() as u64, Ordering::Relaxed);
     result
 }
 
@@ -413,7 +537,7 @@ fn handle_message(
     session: u64,
     state: &ClientState,
     login_id: &mut Option<String>,
-    pending: &mut HashSet<u64>,
+    activity: &mut SessionActivity,
 ) -> Result<()> {
     let (dev, nicehash) = mode;
     if let Some(method) = message.get("method").and_then(Value::as_str) {
@@ -421,10 +545,11 @@ fn handle_message(
             ensure!(login_id.is_some(), "job notification before login");
             let mut job = Job::parse(message["params"].clone(), dev, session)?;
             job.nicehash = nicehash || state.nicehash.load(Ordering::Relaxed);
+            let job = Arc::new(job);
+            state.job.store(Some(job.clone()));
             if !dev {
                 crate::status!("[net] new job {} height {}", job.id, job.height);
             }
-            state.job.store(Some(Arc::new(job)));
         }
         return Ok(());
     }
@@ -458,9 +583,24 @@ fn handle_message(
         if !dev {
             crate::status!("[net] user login accepted");
         }
-    } else if pending.remove(&id) {
+    } else if activity
+        .keepalive_request
+        .is_some_and(|(request_id, _)| request_id == id)
+    {
+        activity.keepalive_request = None;
+        activity.keepalive_rejected = failed;
+        if failed && !dev {
+            let reason: String = message["error"].to_string().chars().take(240).collect();
+            crate::status!(
+                "[net] disabling keepalive for this session after pool rejection ({reason})"
+            );
+        }
+    } else if let Some(share) = activity.pending.remove(&id) {
         if failed {
             state.rejected.fetch_add(1, Ordering::Relaxed);
+            if !dev {
+                activity.log_rejection(&message["error"], share);
+            }
         } else {
             state.accepted.fetch_add(1, Ordering::Relaxed);
         }
@@ -483,8 +623,15 @@ mod tests {
         }
     }
 
+    fn pending_share(sent_at: Instant) -> PendingShare {
+        PendingShare {
+            sent_at,
+            queued_for: Duration::ZERO,
+        }
+    }
+
     #[test]
-    fn developer_failover_keeps_session_boundaries_and_reports_endpoint() {
+    fn developer_failover_drops_old_sessions_and_heights_and_reports_endpoint() {
         use std::io::{BufRead, BufReader};
         let mut pools = Vec::new();
         let mut servers = Vec::new();
@@ -535,7 +682,7 @@ mod tests {
                 assert_eq!(login["params"]["login"], crate::miner::DEV_ADDRESS);
                 let response = json!({"id":1,"result":{"id":format!("session-{number}"),
                     "extensions":["algo"], "job":{"job_id":"same-id", "blob":"00".repeat(76),
-                    "seed_hash":"00".repeat(32), "target":"ffffffff"}}});
+                    "seed_hash":"00".repeat(32), "target":"ffffffff", "height":100}}});
                 writeln!(peer.get_mut(), "{response}").unwrap();
                 line.clear();
                 peer.read_line(&mut line).unwrap();
@@ -571,10 +718,14 @@ mod tests {
                 .is_some_and(|job| job.session != old.session)
         });
         let current = client.state.job.load_full().unwrap();
+        let mut older_height = (*current).clone();
+        older_height.height -= 1;
         client.submitter.submit(&old, 99, [0; 32]);
+        client.submitter.submit(&older_height, 98, [0; 32]);
         client.submitter.submit(&current, 2, [0; 32]);
         await_condition(|| client.state.accepted.load(Ordering::Relaxed) == 2);
-        assert_eq!(client.state.rejected.load(Ordering::Relaxed), 1);
+        assert_eq!(client.state.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(client.state.rejected.load(Ordering::Relaxed), 0);
         assert_eq!(*client.state.endpoint.lock().unwrap(), backup);
         assert!(!control.stopped());
         client.stop();
@@ -663,7 +814,7 @@ mod tests {
     fn negotiated_extensions_control_submits_and_idle_keepalives() {
         let state = ClientState::default();
         let mut login = None;
-        let mut pending = HashSet::new();
+        let mut activity = SessionActivity::new(Instant::now());
         let options = Options::from_cli(
             Cli::try_parse_from([
                 "rxminer",
@@ -680,15 +831,17 @@ mod tests {
         let share = Share {
             job_id: "job".into(),
             session: 1,
+            height: 0,
             nonce: 0xab123456,
             hash: [0x12; 32],
+            queued_at: Instant::now(),
         };
         // A reconnect to a server without extensions must clear the old capabilities.
         for extensions in [json!(["algo", "nicehash", "keepalive"]), json!([])] {
             let advertised = !extensions.as_array().unwrap().is_empty();
             handle_message(json!({"id":1,"result":{"id":"session", "extensions":extensions,
                 "job":{"job_id":"job", "blob":"00".repeat(76), "seed_hash":"00".repeat(32), "target":"ffffffff"}}}),
-                (false, false), 1, &state, &mut login, &mut pending).unwrap();
+                (false, false), 1, &state, &mut login, &mut activity).unwrap();
             let request = share_request(2, "session", &share, &state);
             assert_eq!(request["params"]["nonce"], "563412ab");
             assert_eq!(request["params"].get("algo").is_some(), advertised);
@@ -765,14 +918,18 @@ mod tests {
     fn rejected_login_and_submit_responses() {
         let state = ClientState::default();
         let mut login = None;
-        let mut pending = HashSet::from([2, 3]);
+        let now = Instant::now();
+        let mut activity = SessionActivity::new(now);
+        activity
+            .pending
+            .extend([(2, pending_share(now)), (3, pending_share(now))]);
         assert!(handle_message(
             json!({"id":1,"error":{"message":"denied"}}),
             (true, false),
             1,
             &state,
             &mut login,
-            &mut pending
+            &mut activity
         )
         .is_err());
         handle_message(
@@ -781,7 +938,7 @@ mod tests {
             1,
             &state,
             &mut login,
-            &mut pending,
+            &mut activity,
         )
         .unwrap();
         handle_message(
@@ -790,11 +947,103 @@ mod tests {
             1,
             &state,
             &mut login,
-            &mut pending,
+            &mut activity,
         )
         .unwrap();
         assert_eq!(state.rejected.load(Ordering::Relaxed), 1);
         assert_eq!(state.accepted.load(Ordering::Relaxed), 1);
-        assert!(pending.is_empty());
+        assert!(activity.pending.is_empty());
+    }
+
+    #[test]
+    fn newer_pool_messages_do_not_extend_an_unanswered_share_deadline() {
+        let start = Instant::now();
+        let mut activity = SessionActivity::new(start);
+        let newer = start + SHARE_REPLY_TIMEOUT - Duration::from_secs(1);
+        activity
+            .pending
+            .extend([(2, pending_share(start)), (3, pending_share(newer))]);
+        activity.last_message = newer;
+        assert!(activity.check(newer, 0).is_ok());
+        let deadline = start + SHARE_REPLY_TIMEOUT;
+        let error = activity.check(deadline, 0).unwrap_err();
+        assert!(error.to_string().contains("share request 2"));
+        activity.pending.remove(&2);
+        assert!(activity.check(deadline, 0).is_ok());
+    }
+
+    #[test]
+    fn silent_pool_expires_even_without_shares() {
+        let start = Instant::now();
+        let activity = SessionActivity::new(start);
+        let deadline = start + SESSION_IDLE_TIMEOUT;
+        assert!(activity
+            .check(deadline - Duration::from_secs(1), 60)
+            .is_ok());
+        let error = activity.check(deadline, 60).unwrap_err();
+        assert!(error.to_string().contains("no Stratum messages"));
+        let long_keepalive = SESSION_IDLE_TIMEOUT.as_secs() * 2;
+        assert!(activity.check(deadline, long_keepalive).is_ok());
+    }
+
+    #[test]
+    fn keepalive_requires_a_matching_reply_and_does_not_count_as_a_share() {
+        let state = ClientState::default();
+        let mut login = Some("session".into());
+        let now = Instant::now();
+        let mut activity = SessionActivity::new(now);
+        activity.keepalive_request = Some((2, now));
+        activity.pending.insert(3, pending_share(now));
+
+        handle_message(
+            json!({"id":3,"result":{"status":"OK"}}),
+            (false, false),
+            1,
+            &state,
+            &mut login,
+            &mut activity,
+        )
+        .unwrap();
+        let deadline = now + KEEPALIVE_REPLY_TIMEOUT;
+        assert!(activity
+            .check(deadline, 60)
+            .unwrap_err()
+            .to_string()
+            .contains("keepalive request 2"));
+        handle_message(
+            json!({"id":2,"result":{"status":"KEEPALIVED"}}),
+            (false, false),
+            1,
+            &state,
+            &mut login,
+            &mut activity,
+        )
+        .unwrap();
+        assert!(activity.check(deadline, 60).is_ok());
+        assert!(activity.keepalive_request.is_none());
+        assert!(!activity.keepalive_rejected);
+        assert_eq!(state.accepted.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn explicit_keepalive_rejection_preserves_the_session() {
+        let state = ClientState::default();
+        let mut login = Some("session".into());
+        let now = Instant::now();
+        let mut activity = SessionActivity::new(now);
+        activity.keepalive_request = Some((2, now));
+        handle_message(
+            json!({"id":2,"error":{"code":-32601,"message":"method not found"}}),
+            (false, false),
+            1,
+            &state,
+            &mut login,
+            &mut activity,
+        )
+        .unwrap();
+        assert!(activity.keepalive_request.is_none());
+        assert!(activity.keepalive_rejected);
+        assert!(activity.check(now + KEEPALIVE_REPLY_TIMEOUT, 0).is_ok());
+        assert_eq!(state.rejected.load(Ordering::Relaxed), 0);
     }
 }

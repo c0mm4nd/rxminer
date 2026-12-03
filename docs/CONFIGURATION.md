@@ -51,6 +51,22 @@ NiceHash support can also be negotiated by the login response.
 Share submissions include `algo: "rx/0"` when the server advertises the `algo`
 extension. Negotiated capabilities are reset on reconnect.
 
+When keepalive is enabled, RxMiner sends `keepalived` over the pool connection
+and waits up to 15 seconds for a reply with the same request ID. An unanswered
+heartbeat triggers a reconnect. If the pool explicitly rejects the request,
+RxMiner disables keepalive for that session and continues checking for share
+replies and Stratum activity.
+
+An unanswered share submission expires the connection after 30 seconds. A
+connection also expires after 120 seconds without a Stratum message, or after
+the configured keepalive interval plus 30 seconds if that is longer. Mining
+pauses while the user pool reconnects using its configured transport.
+
+RxMiner handles incoming job updates before sending queued shares. After a
+known height changes, queued shares for the previous height are discarded
+locally. Rejection logs show time spent in the local share queue and time spent
+waiting for the pool reply.
+
 ### Automatic recovery
 
 Pool mining runs under a built-in Rust foreground supervisor by default. The
@@ -206,6 +222,11 @@ Tokens use `Authorization: Bearer TOKEN`. Authentication covers every endpoint.
 Read-only endpoints: `/`, `/summary`, `/hashrates`, `/shares`. `/1/summary` and
 `/2/summary` expose common summary fields and a three-window hashrate array;
 they do not implement the entire external API schema.
+
+The speed log and native share counters include `unconfirmed` for submissions
+that were waiting for a reply when the connection ended and `dropped` for shares
+whose submission was skipped or failed locally. `rejected` counts pool replies
+that explicitly reject a share.
 
 `http.restricted: false` requires a token and enables:
 

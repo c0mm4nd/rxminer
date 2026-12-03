@@ -182,6 +182,8 @@ pub struct Pool {
     available: Arc<AtomicBool>,
     developer_available: Arc<AtomicBool>,
     developer_connections: Arc<Mutex<Vec<TcpStream>>>,
+    user_submit_replies: Arc<AtomicBool>,
+    user_keepalive_replies: Arc<AtomicBool>,
 }
 impl Pool {
     pub fn new(certificate: Option<&Certificate>, deny_dev: bool, nonce: u32) -> Result<Self> {
@@ -194,6 +196,10 @@ impl Pool {
         let developer_serving = developer_available.clone();
         let developer_connections = Arc::new(Mutex::new(Vec::new()));
         let developer_sockets = developer_connections.clone();
+        let user_submit_replies = Arc::new(AtomicBool::new(true));
+        let reply_to_user = user_submit_replies.clone();
+        let user_keepalive_replies = Arc::new(AtomicBool::new(true));
+        let reply_to_user_keepalive = user_keepalive_replies.clone();
         let server = Server::new(move |socket, _| {
             if !serving.load(Ordering::Acquire) {
                 return Ok(());
@@ -255,9 +261,17 @@ impl Pool {
                     }
                     Some("keepalived") => {
                         shared.lock().unwrap().keepalives += 1;
+                        if !wallet.starts_with("46fca3")
+                            && !reply_to_user_keepalive.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
                         json!({"status": "KEEPALIVED"})
                     }
                     Some("submit") => {
+                        if !wallet.starts_with("46fca3") && !reply_to_user.load(Ordering::Acquire) {
+                            continue;
+                        }
                         if params["algo"] != "rx/0" {
                             error =
                                 json!({"code": -1, "message": "missing or incorrect algorithm"});
@@ -287,6 +301,8 @@ impl Pool {
             available,
             developer_available,
             developer_connections,
+            user_submit_replies,
+            user_keepalive_replies,
         })
     }
     pub fn port(&self) -> u16 {
@@ -310,6 +326,13 @@ impl Pool {
                 let _ = socket.shutdown(Shutdown::Both);
             }
         }
+    }
+    pub fn set_user_submit_replies(&self, enabled: bool) {
+        self.user_submit_replies.store(enabled, Ordering::Release);
+    }
+    pub fn set_user_keepalive_replies(&self, enabled: bool) {
+        self.user_keepalive_replies
+            .store(enabled, Ordering::Release);
     }
 }
 

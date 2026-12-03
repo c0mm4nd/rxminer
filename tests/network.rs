@@ -386,6 +386,91 @@ fn developer_outage_keeps_user_mining() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "real Stratum heartbeat and share reply deadlines across local SOCKS5"]
+fn missing_replies_pause_and_reconnect_through_proxy() -> Result<()> {
+    let temp = TempDir::new("missing-replies")?;
+    let cert = Certificate::new(&temp.0)?;
+    let pool = Pool::new(Some(&cert), true, 0)?;
+    let proxy = Proxy::new(true, pool.port())?;
+    let api = Api {
+        port: port()?,
+        token: "missing-replies-token".into(),
+        certificate: None,
+    };
+    let config = temp.0.join("config.json");
+    write_json(
+        &config,
+        &json!({"pools":[{"keepalive":1}], "autosave":false, "watch":false}),
+    )?;
+    let mut command = miner_command(binary())?;
+    command
+        .arg("-c")
+        .arg(&config)
+        .arg("-o")
+        .arg(format!("stratum+ssl://127.0.0.1:{}", pool.port()))
+        .arg("--proxy")
+        .arg(format!("socks5h://127.0.0.1:{}", proxy.port()))
+        .arg("--tls-ca")
+        .arg(&cert.cert)
+        .arg("--tls-fingerprint")
+        .arg(&cert.fingerprint)
+        .args([
+            "-u",
+            "test-wallet",
+            "-t",
+            "1",
+            "--randomx-mode",
+            "light",
+            "--randomx-no-numa",
+            "--no-huge-pages",
+            "--retry-pause",
+            "3",
+            "--http-port",
+        ])
+        .arg(api.port.to_string())
+        .arg("--http-access-token")
+        .arg(&api.token);
+    let mut miner = Process::spawn(&mut command, temp.0.join("miner.log"))?;
+    api.wait_for(&mut miner, 90, |s| {
+        s["shares"]["accepted"].as_u64().unwrap_or(0) > 0 && s["paused"] == false
+    })?;
+    let pid = worker_pid(&miner);
+    wait_until(5, || Ok((pool.snapshot().keepalives >= 2).then_some(())))?;
+    pool.set_user_keepalive_replies(false);
+    let paused = api.wait_for(&mut miner, 25, |s| {
+        s["paused"] == true && s["pool"]["connected"] == false
+    })?;
+    assert!(miner
+        .output()
+        .contains("pool has not replied to keepalive request"));
+    pool.set_user_keepalive_replies(true);
+    let resumed = api.wait_for(&mut miner, 20, |s| {
+        s["paused"] == false
+            && s["shares"]["accepted"].as_u64() > paused["shares"]["accepted"].as_u64()
+    })?;
+    pool.set_user_submit_replies(false);
+    let paused = api.wait_for(&mut miner, 45, |s| {
+        s["paused"] == true
+            && s["pool"]["connected"] == false
+            && s["shares"]["unconfirmed"].as_u64() > resumed["shares"]["unconfirmed"].as_u64()
+    })?;
+    assert_eq!(paused["shares"]["rejected"], 0);
+    assert!(miner
+        .output()
+        .contains("pool has not replied to share request"));
+    pool.set_user_submit_replies(true);
+    api.wait_for(&mut miner, 20, |s| {
+        s["paused"] == false
+            && s["shares"]["accepted"].as_u64() > paused["shares"]["accepted"].as_u64()
+    })?;
+    assert_eq!(worker_pid(&miner), pid);
+    assert_eq!(miner.output().matches("dataset(s) ready").count(), 1);
+    miner.signal(libc::SIGINT)?;
+    miner.success(15)?;
+    Ok(())
+}
+
 fn rpc(api: &Api, method: &str) -> Result<Value> {
     let (status, body) = api.request(
         "POST",
